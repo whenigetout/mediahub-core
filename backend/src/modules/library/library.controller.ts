@@ -124,6 +124,7 @@ export async function libraryRoutes(fastify: FastifyInstance) {
             sort: (query.sort as LibrarySearchParams["sort"]) ?? undefined,
             limit: query.limit ? Number.parseInt(query.limit, 10) : undefined,
             offset: query.offset ? Number.parseInt(query.offset, 10) : undefined,
+            includeExcluded: query.includeExcluded === "1",
         }
 
         return fetchLibrarySearchResults(fastify, params)

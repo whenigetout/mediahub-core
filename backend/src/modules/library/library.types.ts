@@ -12,6 +12,8 @@ export type LibrarySearchParams = {
     sort?: "relevance" | "title" | "year" | "runtime" | "recent"
     limit?: number
     offset?: number
+    /** Off by default: videos marked as "not a JAV video" stay out of results. */
+    includeExcluded?: boolean
 }
 
 export type LibraryItem = {
@@ -115,6 +117,7 @@ export type LibraryStats = {
     totalItems: number
     availableItems: number
     missingMetadataItems: number
+    excludedItems: number
 }
 
 export type ParsedNfo = {

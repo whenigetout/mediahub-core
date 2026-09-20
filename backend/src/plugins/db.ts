@@ -46,6 +46,12 @@ const initializeSchema = (db: Database.Database) => {
             thumbnail_path TEXT,
             nfo_path TEXT,
             metadata_status TEXT NOT NULL DEFAULT 'missing',
+            is_manually_edited INTEGER NOT NULL DEFAULT 0,
+            edited_fields TEXT NOT NULL DEFAULT '[]',
+            metadata_source TEXT,
+            manual_edited_at TEXT,
+            is_excluded INTEGER NOT NULL DEFAULT 0,
+            excluded_reason TEXT,
             search_text TEXT NOT NULL DEFAULT '',
             is_available INTEGER NOT NULL DEFAULT 1,
             file_size INTEGER,
@@ -54,6 +60,29 @@ const initializeSchema = (db: Database.Database) => {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(library_root_id) REFERENCES library_root (id)
+        );
+
+        CREATE TABLE IF NOT EXISTS metadata_change_log (
+            id TEXT PRIMARY KEY,
+            item_id TEXT,
+            scope TEXT NOT NULL DEFAULT 'item',
+            field TEXT NOT NULL,
+            action TEXT NOT NULL,
+            old_value TEXT,
+            new_value TEXT,
+            source TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_metadata_change_log_item
+            ON metadata_change_log (item_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS metadata_provider_cache (
+            code TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (code, provider)
         );
 
         CREATE INDEX IF NOT EXISTS idx_library_item_code
@@ -68,19 +97,6 @@ const initializeSchema = (db: Database.Database) => {
         CREATE INDEX IF NOT EXISTS idx_library_item_search_text
             ON library_item (search_text);
     `)
-
-    const columns = db
-        .prepare(`PRAGMA table_info(library_item)`)
-        .all() as Array<{ name: string }>
-
-    const columnNames = new Set(columns.map((column) => column.name))
-
-    if (!columnNames.has("library_root_id")) {
-        db.exec(`
-            ALTER TABLE library_item
-            ADD COLUMN library_root_id TEXT;
-        `)
-    }
 
     const foreignKeys = db
         .prepare(`PRAGMA foreign_key_list(library_item)`)
@@ -200,6 +216,44 @@ const initializeSchema = (db: Database.Database) => {
                 ON library_item (search_text);
         `)
     }
+
+    // Column additions run last so every upgrade path ends on the same schema,
+    // including databases that were just rebuilt to detach the legacy media_file FK.
+    const columns = db
+        .prepare(`PRAGMA table_info(library_item)`)
+        .all() as Array<{ name: string }>
+
+    const columnNames = new Set(columns.map((column) => column.name))
+
+    const addColumn = (name: string, definition: string) => {
+        if (columnNames.has(name)) {
+            return
+        }
+
+        db.exec(`ALTER TABLE library_item ADD COLUMN ${name} ${definition};`)
+        columnNames.add(name)
+    }
+
+    addColumn("library_root_id", "TEXT")
+
+    // Manual edits are stored in the database rather than written back to .nfo
+    // files, and these two columns are what keep a later scan from overwriting
+    // them: is_manually_edited marks the row, edited_fields lists the fields the
+    // user owns.
+    addColumn("is_manually_edited", "INTEGER NOT NULL DEFAULT 0")
+    addColumn("edited_fields", "TEXT NOT NULL DEFAULT '[]'")
+    addColumn("metadata_source", "TEXT")
+    addColumn("manual_edited_at", "TEXT")
+
+    // is_excluded keeps videos that are not part of the JAV library out of
+    // searches, lookups, and bulk operations without deleting their rows.
+    addColumn("is_excluded", "INTEGER NOT NULL DEFAULT 0")
+    addColumn("excluded_reason", "TEXT")
+
+    db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_library_item_excluded
+            ON library_item (is_excluded);
+    `)
 }
 
 export default fp(async (fastify) => {

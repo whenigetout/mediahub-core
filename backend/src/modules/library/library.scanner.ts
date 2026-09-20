@@ -15,6 +15,7 @@ import {
     markRootUnavailable,
     upsertScanCandidate,
 } from "./library.repository"
+import { detectCode } from "../metadata/metadata.codes"
 
 const VIDEO_EXTENSIONS = new Set([
     ".mp4",
@@ -78,11 +79,6 @@ const parseYear = (value: string | null) => {
 
     const parsed = Number.parseInt(value.slice(0, 4), 10)
     return Number.isFinite(parsed) ? parsed : null
-}
-
-const detectCode = (input: string) => {
-    const match = input.toUpperCase().match(/\b([A-Z]{2,10}-?\d{2,5})\b/)
-    return match?.[1]?.replace(/([A-Z]+)(\d+)/, "$1-$2") ?? null
 }
 
 const parseNfoFile = async (nfoPath: string): Promise<ParsedNfo | null> => {

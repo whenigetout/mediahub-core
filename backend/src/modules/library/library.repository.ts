@@ -201,47 +201,95 @@ export const upsertScanCandidate = (
 
     const uniqueActresses = Array.from(new Set(actresses.filter(Boolean)))
     const uniqueTags = Array.from(new Set(tags.filter(Boolean)))
-    const code =
+    let code =
         candidate.parsedNfo?.code ??
         candidate.enrichedMetadata?.code ??
         null
-    const title =
+    let title =
         candidate.parsedNfo?.title ??
         candidate.enrichedMetadata?.title ??
         null
-    const studio =
+    let studio =
         candidate.parsedNfo?.studio ??
         candidate.enrichedMetadata?.studio ??
         null
-    const runtimeMinutes =
+    let runtimeMinutes =
         candidate.parsedNfo?.runtimeMinutes ??
         candidate.enrichedMetadata?.runtimeMinutes ??
         null
-    const year =
+    let year =
         candidate.parsedNfo?.year ??
         candidate.enrichedMetadata?.year ??
         null
-    const plot = candidate.parsedNfo?.plot ?? null
+    let plot = candidate.parsedNfo?.plot ?? null
+    let finalActresses = uniqueActresses
+    let finalTags = uniqueTags
+
+    const existingItem = fastify.db
+        .prepare(
+            `
+            SELECT
+                id,
+                is_manually_edited,
+                edited_fields,
+                title,
+                code,
+                studio,
+                actresses,
+                tags,
+                plot,
+                year,
+                runtime_minutes
+            FROM library_item
+            WHERE video_path = ?
+            `
+        )
+        .get(candidate.videoPath) as
+        | {
+              id: string
+              is_manually_edited: number
+              edited_fields: string
+              title: string | null
+              code: string | null
+              studio: string | null
+              actresses: string
+              tags: string
+              plot: string | null
+              year: number | null
+              runtime_minutes: number | null
+          }
+        | undefined
+
+    /**
+     * Fields the user edited by hand win over anything a scan re-reads from the
+     * NFO or the legacy code tables. Without this, editing metadata would be
+     * pointless: the next scan of the same folder would silently undo it.
+     */
+    if (existingItem?.is_manually_edited) {
+        const ownedFields = new Set(parseJsonArray(existingItem.edited_fields))
+        const manualActresses = parseJsonArray(existingItem.actresses)
+        const manualTags = parseJsonArray(existingItem.tags)
+
+        if (ownedFields.has("title")) title = existingItem.title
+        if (ownedFields.has("code")) code = existingItem.code
+        if (ownedFields.has("studio")) studio = existingItem.studio
+        if (ownedFields.has("plot")) plot = existingItem.plot
+        if (ownedFields.has("year")) year = existingItem.year
+        if (ownedFields.has("runtimeMinutes")) runtimeMinutes = existingItem.runtime_minutes
+        if (ownedFields.has("actresses")) finalActresses = manualActresses
+        if (ownedFields.has("tags")) finalTags = manualTags
+    }
+
     const metadataStatus = title || code ? "partial" : "missing"
     const searchText = joinSearchText({
         filename: candidate.filename,
         title,
         code,
         studio,
-        actresses: uniqueActresses,
-        tags: uniqueTags,
+        actresses: finalActresses,
+        tags: finalTags,
         plot,
     })
-
-    const existingItem = fastify.db
-        .prepare(
-            `
-            SELECT id
-            FROM library_item
-            WHERE video_path = ?
-            `
-        )
-        .get(candidate.videoPath) as { id: string } | undefined
 
     const itemId = existingItem?.id ?? randomUUID()
 
@@ -317,10 +365,10 @@ export const upsertScanCandidate = (
             title,
             code,
             studio,
-            JSON.stringify(uniqueActresses),
-            uniqueActresses.join(" ").toLowerCase(),
-            JSON.stringify(uniqueTags),
-            uniqueTags.join(" ").toLowerCase(),
+            JSON.stringify(finalActresses),
+            finalActresses.join(" ").toLowerCase(),
+            JSON.stringify(finalTags),
+            finalTags.join(" ").toLowerCase(),
             plot,
             year,
             runtimeMinutes,
@@ -415,7 +463,13 @@ export const getLibraryStats = (fastify: FastifyInstance) => {
             SELECT
                 COUNT(*) AS totalItems,
                 SUM(CASE WHEN is_available = 1 THEN 1 ELSE 0 END) AS availableItems,
-                SUM(CASE WHEN metadata_status = 'missing' THEN 1 ELSE 0 END) AS missingMetadataItems
+                SUM(
+                    CASE
+                        WHEN metadata_status = 'missing' AND is_excluded = 0 THEN 1
+                        ELSE 0
+                    END
+                ) AS missingMetadataItems,
+                SUM(CASE WHEN is_excluded = 1 THEN 1 ELSE 0 END) AS excludedItems
             FROM library_item
             `
         )
@@ -423,12 +477,14 @@ export const getLibraryStats = (fastify: FastifyInstance) => {
         totalItems: number | null
         availableItems: number | null
         missingMetadataItems: number | null
+        excludedItems: number | null
     }
 
     return {
         totalItems: row.totalItems ?? 0,
         availableItems: row.availableItems ?? 0,
         missingMetadataItems: row.missingMetadataItems ?? 0,
+        excludedItems: row.excludedItems ?? 0,
     }
 }
 
@@ -465,6 +521,12 @@ export const searchLibrary = (
     const values: Array<string | number> = []
     const scoreClauses: string[] = []
     const scoreValues: Array<string | number> = []
+
+    // Videos marked as "not a JAV video" are hidden from every search, including
+    // the natural-language and suggestion paths that build on this query.
+    if (!params.includeExcluded) {
+        whereClauses.push("is_excluded = 0")
+    }
 
     const addLikeFilter = (column: string, value?: string) => {
         if (!value?.trim()) {
@@ -671,6 +733,7 @@ export const getLibrarySuggestions = (
                 tags
             FROM library_item
             WHERE is_available = 1
+              AND is_excluded = 0
               AND search_text LIKE ?
             ORDER BY last_scanned_at DESC
             LIMIT 40
@@ -757,6 +820,7 @@ export const findMatchingTags = (
             SELECT DISTINCT tags
             FROM library_item
             WHERE is_available = 1
+              AND is_excluded = 0
               AND tag_text LIKE ?
             LIMIT 200
             `

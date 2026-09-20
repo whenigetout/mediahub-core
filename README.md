@@ -16,6 +16,9 @@ computer. There is no account, no cloud service, and no telemetry.
 - **Saves search presets** so a whole filter set can be restored with one click.
 - **Answers natural-language queries** like "nursing themed with Mio after 2022 without comedy" using a local Ollama model when configured, or a built-in heuristic parser when it is not.
 - **Streams video in the browser** with HTTP range requests, so seeking works, plus thumbnail endpoints for the result cards.
+- **Fixes metadata from a dedicated editor**: filter by what is missing, edit any field, fetch metadata from JAV sources by the inferred product code, and merge actress, tag, or studio spellings across the whole library.
+- **Downloads missing artwork** from whichever source has a cover and saves it beside the video, with every write opt-in and every overwrite confirmed.
+- **Keeps non-JAV files out of the way**: mark them once and they disappear from search, suggestions, merging, and fetches without being deleted.
 
 ## Quick start (one click)
 
@@ -55,6 +58,156 @@ To stop MediaHub, close the two windows named *MediaHub Backend* and *MediaHub F
 6. Click a result card to play it in the player panel on the right.
 
 Scans never modify your media files. They only read file names, sizes, timestamps, and NFO/artwork.
+
+## Metadata editor
+
+Open **Metadata Editor** in the top navigation (or <http://localhost:3000/metadata>). It is the
+place to fix the files a scan could not fully identify, and to clean up names that drifted apart
+over time.
+
+The page has three tabs:
+
+| Tab | What it is for |
+| --- | --- |
+| Browse and edit | Counts at the top double as filters: press *Missing Artwork*, *Missing Code*, *Likely not JAV* or any other count to jump straight to those files. Filter by any combination of missing fields, tick rows, and act on the selection. |
+| Duplicates and merge | Group values that describe the same thing and rename them across the whole library in one action. |
+| Fetch missing | Guess a product code from the file name or title, look it up on the JAV sites, review the result, then apply it — a slice of the library or every matching file. |
+
+### The counts section
+
+| Count | What it means |
+| --- | --- |
+| Missing Artwork | Files with no image beside them. The line under the number shows how many of those are fixable right now because the code is already known. |
+| Missing Code | Files with no product code, so nothing can be looked up for them. |
+| Likely not JAV | Files with no code at all. This is the list to work through when you want to separate your JAV library from everything else. |
+| Marked not JAV | Files you have already marked. They are hidden from search, suggestions, merging, and every fetch. Pressing the count shows them so you can undo the marking. |
+
+Every count is clickable and opens **Browse and edit** filtered to exactly that set.
+
+### Codes first, everything else second
+
+A file is treated as a JAV video when it has a product code — either stored, or readable from its
+title or file name. That rule drives the whole editor:
+
+- Codes are extracted from the NFO, file name, folder name, and title. Each suggestion carries a
+  confidence score and a reason such as *"matches a code already in your database"* or *"found at
+  the start of the file name"*. In the editor they appear as one-click chips above the code field,
+  and a `*` marks a code your database already knows.
+- **Extract codes** in the browse tab writes those suggestions onto the selected files in one go.
+  It needs no network, asks for confirmation, and lists the codes it is about to write. Files
+  without a readable code are skipped.
+- Lookups only run for files that have a code or a convincing guess. A file with no code and no
+  guess is reported as `no-code` instead of being searched for, so nothing is ever matched against
+  an unrelated movie.
+
+### Artwork
+
+Artwork is the fastest win in the editor, and it is deliberately separate from the text fields:
+
+- **Fetch artwork** (in the editor, or *Artwork only* in the fetch tab) downloads the cover and
+  saves it next to the video as `<file name>.jpg`, exactly where a scan looks for artwork. The file
+  on disk is the durable part, so a later rescan rediscovers it.
+- The cover comes from whichever source actually has one. r18.dev has the best titles and romanised
+  cast but often no cover, while JavDB and JavBus always carry one, so the editor pulls the image
+  from them even when the text fields came from r18.dev.
+- Existing artwork is never replaced unless you switch on *Overwrite*. Without it, the run reports
+  "This file already has artwork" for each file it skipped instead of quietly replacing files.
+- Downloads are capped at 8 MB, must really be an image, and time out after `METADATA_TIMEOUT_MS`.
+  A throttled site that answers with an HTML error page is rejected rather than saved as a ".jpg".
+
+### Fixing a lot at once, safely
+
+The fetch tab works on a slice (20 files by default) or on **everything** that matches, and the job
+keeps running in the background with progress and a cancel button.
+
+Before anything is written you choose what may be touched:
+
+- *Artwork only*, *Code only*, or any set of individual fields.
+- *Overwrite* stays off by default, so only empty fields are filled. Each row in the results list
+  says what it *already has*, and the confirmation dialog repeats it as a list, for example
+  "Title on 3 files" — that is the warning before anything is replaced.
+- Tick the results you want and press *Apply N selected*, or apply all of them.
+
+### Marking videos that are not JAV
+
+If a file does not belong in a JAV library, mark it instead of deleting it:
+
+- *Mark as not JAV* in the editor, or the bulk action on a selection. The row, its metadata, and its
+  history stay in the database.
+- Marked files disappear from search, type-ahead suggestions, natural-language search, duplicate
+  merging, and every fetch. They are still visible when you ask for them: the *Not JAV videos*
+  filter in the browse tab, or `includeExcluded=1` on the search API.
+- The mark survives rescans, because the scanner never writes the flag.
+- The **Likely not JAV** count is the practical way to build that list: filter to it, select the rows
+  you agree about, and mark them in one action.
+
+### Fetching metadata
+
+A fetch is always two steps. Looking a code up never writes anything; the values only reach the
+database when you press **Apply** or **Save**. Three sources are queried in parallel and the
+answers are shown side by side, because they differ in useful ways:
+
+| Source | Strengths | Notes |
+| --- | --- | --- |
+| `r18dev` | English titles and romanised actress names, which match how most rows are already stored | Sometimes behind bot protection; can answer 403 or 429. Reported as an error, never fatal. |
+| `javdb` | English tags, maker, release date, duration, female cast | The site switches language by region, so titles and names may come back in Japanese. |
+| `javbus` | Direct per-code pages with cast, genres, studio, runtime | Genres are in Chinese and the tag list is longer. |
+
+Because the sources disagree, **Apply** writes only the fields that are currently empty unless you
+switch on *Overwrite*, and each proposal can be expanded to change the source or edit the values
+first. That matters most for actress names: r18.dev returns them as `Saeko Matsushita`, while
+JavDB and JavBus return `松下紗栄子`.
+
+Codes are inferred from the NFO, file name, folder name, and title. Each guess carries a confidence
+score, and a guess that matches a code already in your database ranks far above one that only looks
+like a code. Files with no code anywhere (many amateur or non-JAV clips) are listed as `no-code`;
+type a code into the editor to look those up by hand, or mark them as not JAV so they stop
+appearing.
+
+Configuration (all optional, in `backend/.env`):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `METADATA_PROVIDERS` | `r18dev,javdb,javbus` | Which sources to use, in priority order. Drop one to skip it. |
+| `METADATA_TIMEOUT_MS` | `12000` | Per-request timeout. |
+| `METADATA_USER_AGENT` | a desktop Chrome string | Sent with every lookup. |
+| `METADATA_JAVBUS_COOKIE` | `existmag=mag; age=verified; dv=1` | JavBus redirects to an age check without it. |
+| `METADATA_JAVDB_COOKIE` | `over18=1; adult=1` | JavDB's age gate. |
+
+Lookups are cached in the `metadata_provider_cache` table for 30 days; **Refresh** in the editor
+bypasses the cache for that one code.
+
+### Merging names and tags
+
+The same actress is often stored under several spellings, and the same is true of tags and studios.
+**Duplicates and merge** scans the distinct values for a field and proposes groups, each with the
+evidence for why they look like one thing and a suggested spelling to keep. Nothing merges until you
+press the button, and you can pick a different target spelling, or edit it, first.
+
+Suggestions are deliberately conservative:
+
+- For **actresses** the scan groups identical words in a different order (`Kimijima Mio` vs
+  `Mio Kimijima`), names that repeat themselves (`Julia Rocca Julia Rocca`), bracketed aliases,
+  contained names (`Mio Kimijima` inside `Mio Kimijima Japan`), and spellings that differ by a
+  letter or two on a shared word (`Mio Kimijima` vs `Mio Kimishima`).
+- For **tags and studios** only exact word matches are grouped, because near-misses there are
+  usually different things: `JUL Series`, `JUQ Series` and `JUX Series` are distinct labels and are
+  never merged automatically.
+
+Anything the scan does not suggest can be merged by hand: search the value list, click the spellings
+to replace, type or click the spelling to keep, and merge. A merge also renames the corresponding
+rows in the legacy code-keyed tables (`actress`, `studio`, `tag`), which is what keeps a later scan
+from reintroducing the old spelling; switch that off with the checkbox if you only want the indexed
+rows touched.
+
+### What happens to your files
+
+The editor never rewrites your videos and never writes `.nfo` sidecars. It only writes artwork
+files, and only when you ask it to (next to the video, as `<file name>.jpg`, or over the artwork it
+already replaced). Every metadata change is stored in `backend/mediahub.db`, marked as hand-edited,
+and listed in `metadata_change_log`. Because rows carry `edited_fields`, a later **Scan Library**
+keeps your values instead of overwriting them with whatever the NFO or the code tables say, while
+still updating the fields you never touched.
 
 ## Manual setup (development)
 
@@ -156,6 +309,10 @@ tags, which do not require CORS at all.
   - `*.scanner.ts` and `*.nlp.ts` — the two worker pieces: directory walking plus NFO parsing, and natural-language query parsing.
   - `*.types.ts` — shared TypeScript types.
 
+The `metadata` module follows the same shape and adds `metadata.providers.ts` (one function per
+external site, each failing independently), `metadata.similarity.ts` (the duplicate-detection
+rules), and `metadata.text.ts` (scrape-safe text helpers that never assume a string).
+
 **Frontend layering** (`frontend/src`):
 
 - `app/layout.tsx`, `app/page.tsx` — the App Router shell; the page just renders the feature.
@@ -199,11 +356,14 @@ mediahub-core/
 │     ├─ routes/index.ts       # /api route mounting
 │     └─ modules/
 │        ├─ library/           # scanning, search, presets, streaming, NLP
+│        ├─ metadata/          # metadata editor: providers, merging, batch fetch
 │        └─ video/             # legacy metadata endpoints
 └─ frontend/
    └─ src/
       ├─ app/                  # App Router shell + /api/library proxy routes
-      └─ features/home/        # HomePage and presentational components
+      ├─ features/home/        # HomePage and presentational components
+      ├─ features/metadata/    # Metadata editor page, tabs, and API client
+      └─ features/shared/      # top navigation shared by every page
 ```
 
 ## API reference
@@ -220,7 +380,7 @@ the JSON routes at the same paths, so `http://localhost:3000/api/library/search`
 | `DELETE` | `/api/library/roots/:id` | Forget a root and mark its items unavailable. |
 | `POST` | `/api/library/scan` | Start a scan. Body optional: `{ "roots": ["E:\\Media"] }`. Returns `202` with the job. |
 | `GET` | `/api/library/scan/current` | Current or last scan job: status, counts, current path, summary, error. |
-| `GET` | `/api/library/search` | Search. Query: `q`, `actress`, `studio`, `code`, `tag`, `includeTags`, `excludeTags`, `metadataStatus`, `yearFrom`, `yearTo`, `sort`, `limit`, `offset`. |
+| `GET` | `/api/library/search` | Search. Query: `q`, `actress`, `studio`, `code`, `tag`, `includeTags`, `excludeTags`, `metadataStatus`, `yearFrom`, `yearTo`, `sort`, `limit`, `offset`, `includeExcluded`. Videos marked as not JAV are excluded unless `includeExcluded=1`. |
 | `GET` | `/api/library/suggestions?q=` | Up to 10 type-ahead suggestions tagged `title`, `code`, `actress`, `tag`, or `studio`. |
 | `POST` | `/api/library/natural-search` | Body `{ "input": "..." }` to receive parsed parameters, `aiUsed`, interpretation, warning, and results. |
 | `GET` | `/api/library/presets` | Saved search presets. |
@@ -230,6 +390,26 @@ the JSON routes at the same paths, so `http://localhost:3000/api/library/search`
 | `GET` | `/api/library/items/:id/thumbnail` | Sidecar artwork bytes (`Cache-Control: no-store`). |
 | `GET` | `/api/library/items/:id/stream` | Video bytes with `Accept-Ranges` and `206 Partial Content` support. |
 | `GET` | `/api/videos`, `/api/videos/search?q=` | Legacy endpoints reading the older `jav_metadata` table; the current UI does not call them. |
+
+The metadata editor uses its own group under the same prefix:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/metadata/summary` | Counts per missing field, configured providers, value totals, recent changes. |
+| `GET` | `/api/metadata/items` | Browse. Query: `q`, `missing` (csv), `missingMode` (`any`/`all`), `status`, `sort`, `limit`, `offset`, `includeUnavailable`, `excluded` (`hide`/`only`/`include`), `possibleNonJav`. Each row carries `missingFields`, `inferredCodes`, and `isExcluded`. |
+| `GET` | `/api/metadata/items/:id` | One item in editor shape. |
+| `PATCH` | `/api/metadata/items/:id` | Update any subset of `title`, `code`, `studio`, `actresses`, `tags`, `plot`, `year`, `runtimeMinutes`. Marks the fields as hand-edited. |
+| `POST` | `/api/metadata/exclude` | Body `{ itemIds, excluded, reason? }`. Marks videos as not JAV (or puts them back). |
+| `POST` | `/api/metadata/apply-codes` | Body `{ itemIds? , all?, minConfidence?, overwriteExisting? }`. Writes the codes read from titles and file names. |
+| `GET` | `/api/metadata/values?field=` | Distinct values with counts for `actress`, `tag`, or `studio`. |
+| `GET` | `/api/metadata/duplicates?field=` | Suggested duplicate groups with evidence and a suggested target spelling. |
+| `POST` | `/api/metadata/merge` | Body `{ field, sources[], target, includeLegacy }`. Renames across the library and the legacy tables. |
+| `POST` | `/api/metadata/lookup` | Body `{ itemId?, code?, providers?, refresh? }`. Read-only lookup across providers. |
+| `POST` | `/api/metadata/apply` | Body `{ itemId, candidate, overwriteExisting?, applyFields? }`. Writes one reviewed candidate. |
+| `POST` | `/api/metadata/fetch` | Start a batch job. Body: `{ missingField?, all?, limit?, minConfidence?, includeUnavailable?, includeExcluded? }`. `all: true` ignores the limit. |
+| `GET` | `/api/metadata/fetch/current` | Progress and proposals for the batch job. |
+| `POST` | `/api/metadata/fetch/apply` | Apply reviewed proposals, optionally with per-item value overrides. |
+| `POST` | `/api/metadata/fetch/cancel` | Stop the running batch job. |
 
 ## Data model
 
@@ -254,11 +434,28 @@ Indexes exist on `code`, `metadata_status`, `root_path`, and `search_text`.
 
 **`search_preset`** — `name` (unique), `params_json` (the saved filter set), timestamps.
 
+**Metadata editor columns on `library_item`** — `is_manually_edited`, `edited_fields` (JSON array of
+the field names you own), `metadata_source` (who wrote the current values: `manual`, `merge`, or a
+provider id), and `manual_edited_at`. A scan keeps the fields listed in `edited_fields` and updates
+everything else as usual.
+
+**Marking videos as not JAV** — `is_excluded` (0/1) and `excluded_reason` on `library_item`. Excluded
+rows keep all their data; searches, suggestions, merges, and fetch jobs simply skip them unless they
+are asked for, and a scan never changes the flag.
+
+**`metadata_change_log`** — one row per changed field: `item_id` (null for a library-wide merge),
+`scope` (`item` or `merge`), `field`, `action` (`update`, `fetch`, `merge`), `old_value`,
+`new_value`, `source`, `created_at`. This is what the editor calls *Recent edits*.
+
+**`metadata_provider_cache`** — `code`, `provider`, `payload_json`, `fetched_at`. Lookups are reused
+for 30 days so the same code is not re-fetched for every file that shares it.
+
 The database that ships with this repository also contains older, code-keyed metadata tables
 (`jav_metadata`, `actress`, `studio`, `tag`, `video_actress`, `video_tag`, plus the currently
 unused `library`, `root_folder`, `media_file`, `metadata_job`, `sync_job`). The scanner reads
 them to fill in title, studio, year, runtime, actresses, and tags when a detected code matches.
-Nothing in the current codebase writes to them.
+A metadata merge optionally renames the matching rows in `actress`, `studio`, and `tag`; nothing
+else writes to them.
 
 ## How scanning works
 
@@ -295,11 +492,25 @@ Nothing in the current codebase writes to them.
 
 **Some files will not play in the browser** — the API streams the original bytes with a per-extension content type, so playback depends on browser codec support (typically H.264/AAC in MP4). MKV/AVI files with other codecs may download or fail instead of playing.
 
+**The metadata editor finds nothing for a code** — the sites throttle and geo-block. r18.dev often answers 403 or 429, and JavBus shows an age-check page if its cookie stops working. The editor lists each provider's message under the search box; try another provider, reduce `METADATA_PROVIDERS`, or copy fresh cookies from a browser session into `METADATA_JAVBUS_COOKIE` / `METADATA_JAVDB_COOKIE`. Nothing is written unless you press Apply.
+
+**A fetched title or actress came back in Japanese** — that is the source, not a bug. r18.dev returns English titles and romanised names; JavDB and JavBus return them in Japanese, and JavBus genres are Chinese. Expand a proposal in **Fetch missing**, or use the source dropdown in **Browse and edit**, to pick the wording you want before applying.
+
+**Artwork is not being written** — check the message under the button. Common causes: the file already has artwork and *Overwrite* is off, the provider returned no cover for that code, or the folder next to the video is read-only. The download is also rejected when the site answers with an HTML page instead of an image.
+
+**A video vanished from search** — it is probably marked as not JAV. Set the browse tab's *Not JAV videos* filter to *Only marked videos* to see them, then press *Keep in library*, or search with `includeExcluded=1`.
+
 **AI search reports "Not Configured" or "Not Ready"** — expected until `OLLAMA_SEARCH_MODEL` is set in `backend/.env` and `ollama serve` is reachable. Heuristic parsing keeps working without it.
 
 ## Known limitations
 
 - The indexer is read-only and offline; it never downloads metadata from the internet.
+- The metadata editor is the only code that reaches the network, and only for a code you ask it to look up. A batch run is limited by how fast the sites answer; 20 files is a comfortable batch.
+- Fetching a whole library is supported but not fast: the sites answer in about a second each, so 200 files take a few minutes. Start it, leave it running, and stop it with *Cancel* if you change your mind. Lookups already cached (30 days) return instantly.
+- The editor writes artwork files next to your videos. Nothing else on disk is touched, and existing artwork needs *Overwrite* before it will be replaced.
+- Duplicate suggestions are conservative on purpose: a near-miss is only offered when the values share a word, so noisier pairs and unrelated names have to be merged by hand. Everything offered is still a suggestion you confirm.
+- The editor stores its changes in the database and never rewrites `.nfo` sidecars or media files. If you want the changes in the NFO, write them there yourself; the database keeps them either way.
+- Fetched titles and cast come back in whatever language the source uses, so a merge after fetching may be needed when r18.dev (romanised) and JavDB/JavBus (Japanese) disagree.
 - Scan progress lives in memory and is lost if the backend restarts mid-scan. Only the resulting index is persisted.
 - Search uses `LIKE` scans over a denormalised column rather than SQLite FTS5. That is comfortable at a few thousand rows and would need revisiting around 100k+.
 - There is no authentication and no multi-user data. The API binds to `127.0.0.1` only, but **`next dev` listens on all interfaces by default**, so the UI on port 3000 can be reachable from your local network. Run `npx next dev -H 127.0.0.1` if you want it loopback-only.
@@ -330,7 +541,15 @@ If you are learning the codebase, these are the highest-value seams:
 | Change search ranking or filters | `searchLibrary` in `backend/src/modules/library/library.repository.ts` |
 | Change natural-language parsing | `backend/src/modules/library/library.nlp.ts` |
 | Add a table or column | `initializeSchema` in `backend/src/plugins/db.ts` |
+| Edit metadata in bulk, or change which fields a scan protects | `updateItemMetadata` and the `is_manually_edited` handling in `backend/src/modules/library/library.repository.ts` |
+| Add or change a metadata source | `backend/src/modules/metadata/metadata.providers.ts` (one function per site) |
+| Change how duplicates are grouped | `backend/src/modules/metadata/metadata.similarity.ts` |
+| Change the batch fetch pipeline | `startFetchJob` and `applyFetchResults` in `backend/src/modules/metadata/metadata.service.ts` |
+| Change how artwork is downloaded or saved | `backend/src/modules/metadata/metadata.artwork.ts` |
+| Change how a non-JAV mark is honoured | the `is_excluded` predicates in `backend/src/modules/metadata/metadata.repository.ts` and `searchLibrary` in the library repository |
+| Improve code extraction from titles | `backend/src/modules/metadata/metadata.codes.ts` |
 | Change the UI | `frontend/src/features/home/HomePage.tsx` (state and layout) plus its `components/` folder |
+| Change the metadata editor | `frontend/src/features/metadata/MetadataEditorPage.tsx` plus its `components/` folder |
 | Call a new backend route from the UI | Add a proxy route under `frontend/src/app/api/library/…`, then fetch it from `HomePage.tsx` |
 
 Everything is typed end to end in TypeScript, so `npx tsc --noEmit` in `backend/` and
