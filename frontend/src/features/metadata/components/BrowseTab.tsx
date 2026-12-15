@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { metadataApi } from "../api"
 import { styles } from "../styles"
 import {
@@ -10,6 +10,11 @@ import {
     MISSING_FIELD_ORDER,
     MetadataItem,
     MissingField,
+    RateLimitOverview,
+    SelectionJob,
+    SelectionOperation,
+    SelectionResultStatus,
+    estimateBatchWait,
 } from "../types"
 import { EditorPanel } from "./EditorPanel"
 
@@ -18,6 +23,8 @@ type Props = {
     onItemsChanged: () => void
     /** A filter pushed in by the counts section, e.g. "missing artwork". */
     request: BrowseRequest | null
+    /** The live fetch pace, used to say how long a selection will take. */
+    rateLimit: RateLimitOverview | null
 }
 
 const SORT_OPTIONS: Array<{ value: string; label: string }> = [
@@ -29,17 +36,36 @@ const SORT_OPTIONS: Array<{ value: string; label: string }> = [
     { value: "year", label: "Year" },
 ]
 
-const PAGE_SIZE = 25
+const PAGE_SIZE_OPTIONS = [25, 50, 100, 200]
+const DEFAULT_PAGE_SIZE = 25
+const PAGE_SIZE_STORAGE_KEY = "mediahub.metadata.pageSize"
+
+const SELECTION_STATUS_LABELS: Record<SelectionResultStatus, string> = {
+    saved: "saved",
+    skipped: "skipped",
+    "already-has": "already has it",
+    "no-code": "no code",
+    "not-found": "not found",
+    failed: "failed",
+}
 
 /**
  * Filter the library down to what needs work, then fix it one file or one
  * selection at a time.
  *
- * Bulk actions are deliberately few and always confirmed: the two that exist are
- * "write the code I can already read off the file name" (no network, reversible)
- * and "this is not a JAV video" (excluded from everything until undone).
+ * The selection toolbar carries the mass actions: read the code off the file
+ * name (no network, only onto files that have no code), fetch a cover, fill every
+ * empty field from the sources, and mark a row as not JAV. The first three are
+ * safe by default - they touch only what is missing - and replacing a value that
+ * already exists takes the explicit overwrite switch. Anything that writes asks
+ * for confirmation first.
  */
-export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props) => {
+export const BrowseTab = ({
+    summaryRefreshKey,
+    onItemsChanged,
+    request,
+    rateLimit,
+}: Props) => {
     const [query, setQuery] = useState("")
     const [debouncedQuery, setDebouncedQuery] = useState("")
     const [missing, setMissing] = useState<MissingField[]>([])
@@ -47,6 +73,7 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
     const [status, setStatus] = useState<"all" | "missing" | "partial">("all")
     const [sort, setSort] = useState("incomplete")
     const [page, setPage] = useState(1)
+    const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
     const [includeUnavailable, setIncludeUnavailable] = useState(false)
     const [excluded, setExcluded] = useState<"hide" | "only" | "include">("hide")
     const [possibleNonJav, setPossibleNonJav] = useState(false)
@@ -58,11 +85,27 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState("")
     const [message, setMessage] = useState("")
+    const [selectionJob, setSelectionJob] = useState<SelectionJob | null>(null)
+    const [overwriteExisting, setOverwriteExisting] = useState(false)
+    const [jobBusy, setJobBusy] = useState(false)
 
     useEffect(() => {
         const timer = setTimeout(() => setDebouncedQuery(query), 300)
         return () => clearTimeout(timer)
     }, [query])
+
+    // Per-page size is a personal preference, so it outlives a reload. It is
+    // read after mount so the server-rendered HTML matches the first paint.
+    useEffect(() => {
+        const stored = Number.parseInt(
+            window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY) ?? "",
+            10
+        )
+        if (PAGE_SIZE_OPTIONS.includes(stored)) {
+            setPageSize(stored)
+            setPage(1)
+        }
+    }, [])
 
     // A request from the counts section replaces the filters outright.
     useEffect(() => {
@@ -92,8 +135,8 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
                 missingMode,
                 status,
                 sort,
-                limit: PAGE_SIZE,
-                offset: (page - 1) * PAGE_SIZE,
+                limit: pageSize,
+                offset: (page - 1) * pageSize,
                 includeUnavailable,
                 excluded,
                 possibleNonJav,
@@ -121,6 +164,7 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
         status,
         sort,
         page,
+        pageSize,
         includeUnavailable,
         excluded,
         possibleNonJav,
@@ -129,6 +173,55 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
     useEffect(() => {
         void loadItems()
     }, [loadItems, summaryRefreshKey])
+
+    const selectionRunning =
+        selectionJob?.status === "running" || selectionJob?.status === "queued"
+
+    const refreshSelectionJob = useCallback(async () => {
+        try {
+            const current = await metadataApi.selectionJob()
+            setSelectionJob(current.jobId === "idle" ? null : current)
+        } catch {
+            // A failed poll is not worth interrupting the person for.
+        }
+    }, [])
+
+    useEffect(() => {
+        void refreshSelectionJob()
+    }, [refreshSelectionJob])
+
+    useEffect(() => {
+        if (!selectionRunning) {
+            return
+        }
+
+        const timer = setInterval(() => void refreshSelectionJob(), 1500)
+        return () => clearInterval(timer)
+    }, [selectionRunning, refreshSelectionJob])
+
+    // When a selection job finishes, reload the list and refresh the counts once.
+    const lastSelectionStatus = useRef(selectionJob?.status ?? "idle")
+    useEffect(() => {
+        const status = selectionJob?.status
+        if (!status) {
+            lastSelectionStatus.current = "idle"
+            return
+        }
+
+        const wasRunning =
+            lastSelectionStatus.current === "running" ||
+            lastSelectionStatus.current === "queued"
+        lastSelectionStatus.current = status
+
+        if (
+            wasRunning &&
+            (status === "completed" || status === "failed" || status === "cancelled")
+        ) {
+            setChecked([])
+            void loadItems()
+            onItemsChanged()
+        }
+    }, [selectionJob, loadItems, onItemsChanged])
 
     // Keep the editor pointed at the freshest copy of the selected row.
     useEffect(() => {
@@ -202,6 +295,17 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
     const checkedWithGuess = checkedItems.filter(
         (item) => !item.code && item.inferredCodes.length > 0
     ).length
+    const checkedWithoutCode = checkedItems.length - checkedWithCode
+    const checkedWithArtwork = checkedItems.filter((item) => item.thumbnailPath).length
+    const checkedMissingArtwork = checkedItems.length - checkedWithArtwork
+    // How long the ticked rows will take at the pace the backend is using now.
+    const selectionEta = estimateBatchWait(rateLimit, checked.length)
+    const remainingEta = selectionJob
+        ? estimateBatchWait(
+              rateLimit,
+              Math.max(selectionJob.totalItems - selectionJob.processedItems, 0)
+          )
+        : null
 
     const markExcluded = async (excludedValue: boolean) => {
         if (!checked.length) {
@@ -248,9 +352,19 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
             return
         }
 
+        if (checkedWithoutCode === 0) {
+            setMessage(
+                `All ${checked.length} selected file(s) already have a code in their metadata, ` +
+                    "so there is nothing to extract. Extract codes only writes onto files that " +
+                    "have no code yet; use Fetch artwork or Fetch all missing metadata for the rest."
+            )
+            return
+        }
+
         if (checkedWithGuess === 0) {
             setMessage(
-                "None of the selected files has a code in its name or title, so there is nothing to extract."
+                `${checkedWithoutCode} selected file(s) have no code, but none of them has a ` +
+                    "readable code in its name or title, so there is nothing to extract."
             )
             return
         }
@@ -258,6 +372,7 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
         const confirmed = window.confirm(
             `Write the code found in the file name or title onto ${checkedWithGuess} of the ` +
                 `${checked.length} selected file(s)?\n\n` +
+                `${checkedWithCode} already have a code and will be left untouched.\n\n` +
                 checkedItems
                     .filter((item) => !item.code && item.inferredCodes.length)
                     .slice(0, 8)
@@ -267,7 +382,7 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
                     )
                     .join("\n") +
                 (checkedWithGuess > 8 ? `\n... and ${checkedWithGuess - 8} more` : "") +
-                "\n\nFiles without a readable code are skipped."
+                "\n\nFiles that already have a code, and files with no readable code, are skipped."
         )
         if (!confirmed) {
             return
@@ -275,15 +390,24 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
 
         setBusy(true)
         setError("")
+        setMessage("")
 
         try {
             const result = await metadataApi.applyCodes({
                 itemIds: checked,
                 minConfidence: 0.6,
             })
+            const alreadyHadACode = result.skipped.filter((entry) =>
+                /already has a code/i.test(entry.reason)
+            ).length
+            const noReadableCode = result.skipped.length - alreadyHadACode
             setMessage(
-                `Wrote ${result.updatedItems} code(s); skipped ${result.skipped.length}. ` +
-                    "They are now searchable by code and ready to fetch metadata."
+                `Wrote ${result.updatedItems} code(s).` +
+                    (result.skipped.length
+                        ? ` Skipped ${result.skipped.length} (${alreadyHadACode} already had a code, ` +
+                          `${noReadableCode} had no readable code).`
+                        : "") +
+                    " Files with a new code are now searchable by code and ready for a fetch."
             )
             setChecked([])
             await loadItems()
@@ -297,8 +421,110 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
         }
     }
 
+    const changePageSize = (value: number) => {
+        setPageSize(value)
+        setPage(1)
+
+        try {
+            window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(value))
+        } catch {
+            // Private mode or a full quota: the choice simply will not persist.
+        }
+    }
+
+    const startSelection = async (operation: SelectionOperation) => {
+        if (!checked.length || selectionRunning || jobBusy) {
+            return
+        }
+
+        if (operation === "artwork") {
+            if (!overwriteExisting && checkedMissingArtwork === 0) {
+                setMessage(
+                    `All ${checked.length} selected file(s) already have artwork. Tick ` +
+                        '"Replace existing artwork" to download new covers for them.'
+                )
+                return
+            }
+
+            const lines = [
+                `Fetch artwork for ${checked.length} selected file(s)?`,
+                "",
+                overwriteExisting
+                    ? `Overwrite is on: ${checkedWithArtwork} already have artwork that will be replaced.`
+                    : `${checkedMissingArtwork} have no artwork and will be fetched; ` +
+                      `${checkedWithArtwork} already have artwork and are skipped.`,
+                `${checkedWithCode} have a stored code and ${checkedWithGuess} more can use a ` +
+                    "code read from the file name. Files with neither are skipped.",
+                ...(selectionEta
+                    ? [`At the current pace this takes about ${selectionEta.label}.`]
+                    : []),
+            ]
+            if (!window.confirm(lines.join("\n"))) {
+                return
+            }
+        } else {
+            const lines = [
+                `Fetch all missing metadata for ${checked.length} selected file(s)?`,
+                "",
+                overwriteExisting
+                    ? "Overwrite is on: fields and artwork that already exist will be replaced."
+                    : "Only empty fields are filled. Values a file already has, including its " +
+                      "artwork, are left alone.",
+                `${checkedWithCode} have a stored code and ${checkedWithGuess} more can use a ` +
+                    "code read from the file name. Files with neither are skipped.",
+                "",
+                ...(selectionEta
+                    ? [`At the current pace this takes about ${selectionEta.label}.`, ""]
+                    : []),
+                "The job runs in the background; progress appears below.",
+            ]
+            if (!window.confirm(lines.join("\n"))) {
+                return
+            }
+        }
+
+        setJobBusy(true)
+        setError("")
+        setMessage("")
+
+        try {
+            const started = await metadataApi.startSelection({
+                itemIds: checked,
+                operation,
+                overwriteExisting,
+            })
+            lastSelectionStatus.current = started.status
+            setSelectionJob(started)
+            setMessage(
+                started.totalItems
+                    ? `${
+                          operation === "artwork" ? "Fetching artwork for" : "Fetching metadata for"
+                      } ${started.totalItems} file(s). Progress appears below; nothing else is blocked.`
+                    : "There was nothing to do for that selection."
+            )
+        } catch (actionError) {
+            setError(
+                actionError instanceof Error ? actionError.message : "The job could not start."
+            )
+        } finally {
+            setJobBusy(false)
+        }
+    }
+
+    const cancelSelection = async () => {
+        setJobBusy(true)
+
+        try {
+            setSelectionJob(await metadataApi.cancelSelection())
+        } catch {
+            setError("Could not cancel the job.")
+        } finally {
+            setJobBusy(false)
+        }
+    }
+
     const total = data?.total ?? 0
-    const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+    const pageCount = Math.max(1, Math.ceil(total / pageSize))
     const summary = data?.librarySummary
 
     return (
@@ -501,6 +727,31 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
                         >
                             {allChecked ? "Clear this page" : "Select this page"}
                         </button>
+                        <label
+                            style={{
+                                ...styles.row,
+                                fontSize: "12px",
+                                marginLeft: "auto",
+                                color: "#94a3b8",
+                            }}
+                        >
+                            Per page
+                            <select
+                                style={{ ...styles.select, width: "auto" }}
+                                value={pageSize}
+                                onChange={(event) =>
+                                    changePageSize(
+                                        Number.parseInt(event.target.value, 10)
+                                    )
+                                }
+                            >
+                                {PAGE_SIZE_OPTIONS.map((size) => (
+                                    <option key={size} value={size}>
+                                        {size}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
                     </div>
 
                     {checked.length ? (
@@ -509,19 +760,84 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
                                 <strong>{checked.length} selected</strong>
                                 <span style={styles.itemMeta}>
                                     {checkedWithCode} with a code, {checkedWithGuess} with a
-                                    code guess
+                                    code guess, {checkedWithArtwork} with artwork
                                 </span>
                             </div>
-                            <div style={{ ...styles.row, marginTop: "8px" }}>
+
+                            <div style={{ ...styles.row, marginTop: "10px" }}>
                                 <button
                                     type="button"
                                     style={styles.smallButton}
-                                    disabled={busy}
+                                    disabled={busy || jobBusy || selectionRunning}
                                     onClick={() => void extractCodes()}
-                                    title="Read the code out of the file name or title and write it"
+                                    title={
+                                        "Writes the code read from the file name or title onto the " +
+                                        "selected files that have no code. Files that already have a " +
+                                        "code in their metadata are left untouched."
+                                    }
                                 >
                                     Extract codes
                                 </button>
+                                <span style={styles.statHint}>
+                                    writes only onto files with no code (
+                                    {checkedWithoutCode} of {checked.length})
+                                </span>
+                            </div>
+
+                            <div style={{ ...styles.row, marginTop: "10px" }}>
+                                <button
+                                    type="button"
+                                    style={{
+                                        ...styles.primaryButton,
+                                        ...(jobBusy || selectionRunning
+                                            ? styles.disabledButton
+                                            : {}),
+                                    }}
+                                    disabled={jobBusy || selectionRunning}
+                                    onClick={() => void startSelection("metadata")}
+                                    title={
+                                        "Look the code up and fill every empty field, including " +
+                                        "artwork. Existing values are kept unless overwrite is on."
+                                    }
+                                >
+                                    {selectionRunning && selectionJob?.operation === "metadata"
+                                        ? "Fetching..."
+                                        : "Fetch all missing metadata"}
+                                </button>
+                                <button
+                                    type="button"
+                                    style={{
+                                        ...styles.secondaryButton,
+                                        ...(jobBusy || selectionRunning
+                                            ? styles.disabledButton
+                                            : {}),
+                                    }}
+                                    disabled={jobBusy || selectionRunning}
+                                    onClick={() => void startSelection("artwork")}
+                                    title={
+                                        "Download a cover for the selected files that are missing " +
+                                        "one. Tick overwrite to replace the artwork they already have."
+                                    }
+                                >
+                                    {selectionRunning && selectionJob?.operation === "artwork"
+                                        ? "Fetching..."
+                                        : "Fetch artwork"}
+                                </button>
+                            </div>
+
+                            <label style={{ ...styles.row, marginTop: "8px", fontSize: "12px" }}>
+                                <input
+                                    type="checkbox"
+                                    checked={overwriteExisting}
+                                    onChange={(event) =>
+                                        setOverwriteExisting(event.target.checked)
+                                    }
+                                />
+                                Replace existing artwork and fields ({checkedWithArtwork} with
+                                artwork; off = fill blanks only)
+                            </label>
+
+                            <div style={{ ...styles.row, marginTop: "10px" }}>
                                 <button
                                     type="button"
                                     style={styles.secondaryButton}
@@ -547,6 +863,114 @@ export const BrowseTab = ({ summaryRefreshKey, onItemsChanged, request }: Props)
                                     Clear selection
                                 </button>
                             </div>
+
+                            <p style={{ ...styles.statusLine, color: "#bae6fd" }}>
+                                Extract codes is instant and offline. Fetching artwork and metadata
+                                needs a code: stored, or read from the file name. Files with neither
+                                are reported as &quot;no code&quot; instead of being guessed at.
+                                {selectionEta
+                                    ? ` At the current pace the fetch takes about ${selectionEta.label}.`
+                                    : ""}
+                            </p>
+                        </div>
+                    ) : null}
+
+                    {selectionJob ? (
+                        <div style={{ ...styles.infoBox, marginTop: "10px" }}>
+                            <div style={styles.row}>
+                                <strong>
+                                    {selectionJob.operation === "artwork"
+                                        ? "Artwork fetch"
+                                        : "Metadata fetch"}
+                                </strong>
+                                <span style={styles.badge}>
+                                    {selectionJob.status}
+                                </span>
+                                <span style={styles.itemMeta}>
+                                    {selectionJob.processedItems} of {selectionJob.totalItems}{" "}
+                                    processed
+                                </span>
+                                {selectionJob.overwriteExisting ? (
+                                    <span style={styles.badgeWarn}>overwrite on</span>
+                                ) : null}
+                            </div>
+
+                            <div style={styles.progressTrack}>
+                                <div
+                                    style={{
+                                        ...styles.progressFill,
+                                        width: `${
+                                            selectionJob.totalItems
+                                                ? Math.min(
+                                                      100,
+                                                      Math.round(
+                                                          (selectionJob.processedItems /
+                                                              selectionJob.totalItems) *
+                                                              100
+                                                      )
+                                                  )
+                                                : 0
+                                        }%`,
+                                    }}
+                                />
+                            </div>
+
+                            <p style={styles.statusLine}>
+                                saved {selectionJob.savedCount}, skipped{" "}
+                                {selectionJob.skippedCount}, no code{" "}
+                                {selectionJob.noCodeCount}, not found{" "}
+                                {selectionJob.notFoundCount}, failed{" "}
+                                {selectionJob.failedCount}
+                                {selectionRunning && remainingEta
+                                    ? ` - about ${remainingEta.label} left at the current pace`
+                                    : ""}
+                            </p>
+                            {selectionJob.currentItem ? (
+                                <p style={styles.pathLine}>
+                                    current: {selectionJob.currentItem}
+                                </p>
+                            ) : null}
+                            {selectionJob.error ? (
+                                <p style={styles.errorLine}>{selectionJob.error}</p>
+                            ) : null}
+
+                            <div style={{ ...styles.row, marginTop: "8px" }}>
+                                <button
+                                    type="button"
+                                    style={styles.secondaryButton}
+                                    disabled={!selectionRunning || jobBusy}
+                                    onClick={() => void cancelSelection()}
+                                >
+                                    Cancel job
+                                </button>
+                                <button
+                                    type="button"
+                                    style={styles.ghostButton}
+                                    onClick={() => {
+                                        setSelectionJob(null)
+                                        lastSelectionStatus.current = "idle"
+                                    }}
+                                >
+                                    Dismiss results
+                                </button>
+                            </div>
+
+                            {selectionJob.results.length ? (
+                                <div
+                                    style={{
+                                        ...styles.pre,
+                                        maxHeight: "200px",
+                                    }}
+                                >
+                                    {selectionJob.results.map((result) => (
+                                        <div key={result.itemId}>
+                                            [{SELECTION_STATUS_LABELS[result.status]}]{" "}
+                                            {result.code ? `${result.code} - ` : ""}
+                                            {result.filename} - {result.detail}
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : null}
                         </div>
                     ) : null}
 

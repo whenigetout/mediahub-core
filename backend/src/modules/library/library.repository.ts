@@ -538,13 +538,23 @@ export const searchLibrary = (
     }
 
     const terms = splitSearchTerms(params.q)
+    const alternatives = (params.alternatives ?? []).map(splitSearchTerms).filter(group => group.length)
+    if (terms.length && alternatives.length) {
+        const groups = [terms, ...alternatives]
+        whereClauses.push("(" + groups.map(group =>
+            "(" + group.map(() => "instr(search_text, ?) > 0").join(" AND ") + ")"
+        ).join(" OR ") + ")")
+        values.push(...groups.flat())
+    }
     const normalizedQuery = params.q?.trim()
         ? normalizeSearchText(params.q)
         : null
 
     for (const term of terms) {
-        whereClauses.push("search_text LIKE ?")
-        values.push(`%${term}%`)
+        if (!alternatives.length) {
+            whereClauses.push("search_text LIKE ?")
+            values.push(`%${term}%`)
+        }
 
         scoreClauses.push(`
             CASE WHEN LOWER(COALESCE(code, '')) = ? THEN 120 ELSE 0 END +

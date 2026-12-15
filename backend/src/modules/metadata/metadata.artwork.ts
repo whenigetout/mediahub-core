@@ -15,6 +15,7 @@
 import { FastifyInstance } from "fastify"
 import { promises as fs } from "fs"
 import path from "path"
+import { noteResponse, withRateLimit } from "./metadata.ratelimit"
 import { setItemThumbnailPath } from "./metadata.repository"
 import { MetadataArtworkResult, MetadataEditorItem } from "./metadata.types"
 
@@ -140,41 +141,71 @@ export const downloadArtworkForItem = async (
         path.extname(item.videoPath)
     )
 
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), getTimeoutMs())
+    type DownloadOutcome =
+        | { ok: true; buffer: Buffer; contentType: string; extension: string }
+        | { ok: false; reason: string }
 
-    let buffer: Buffer
-    let contentType: string
-    let extension: string
+    // Cover images come from the same sites that ban for hammering, so the
+    // download is paced per host. The timeout only starts once our turn comes
+    // round, otherwise a queued download would time out before it was sent.
+    const imageKey = `image:${parsedUrl.hostname}`
+    let outcome: DownloadOutcome
 
     try {
-        const response = await fetch(parsedUrl.toString(), {
-            redirect: "follow",
-            signal: controller.signal,
-            headers: {
-                "User-Agent": getUserAgent(),
-                Accept: "image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8",
-            },
-        })
+        outcome = await withRateLimit<DownloadOutcome>(
+            imageKey,
+            parsedUrl.hostname,
+            async () => {
+                const controller = new AbortController()
+                const timer = setTimeout(() => controller.abort(), getTimeoutMs())
 
-        if (!response.ok) {
-            return skipped(`The cover download returned HTTP ${response.status}.`)
-        }
+                try {
+                    const response = await fetch(parsedUrl.toString(), {
+                        redirect: "follow",
+                        signal: controller.signal,
+                        headers: {
+                            "User-Agent": getUserAgent(),
+                            Accept: "image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8",
+                        },
+                    })
 
-        const derived = deriveExtension(
-            response.headers.get("content-type") ?? "",
-            response.url || parsedUrl.toString()
+                    noteResponse(imageKey, parsedUrl.hostname, {
+                        status: response.status,
+                        retryAfter: response.headers.get("retry-after"),
+                    })
+
+                    if (!response.ok) {
+                        return {
+                            ok: false,
+                            reason: `The cover download returned HTTP ${response.status}.`,
+                        }
+                    }
+
+                    const derived = deriveExtension(
+                        response.headers.get("content-type") ?? "",
+                        response.url || parsedUrl.toString()
+                    )
+
+                    if (!derived.isImage) {
+                        return {
+                            ok: false,
+                            reason: `The cover URL returned ${
+                                derived.contentType || "an unknown type"
+                            } instead of an image.`,
+                        }
+                    }
+
+                    return {
+                        ok: true,
+                        buffer: await readBodyWithLimit(response, MAX_ARTWORK_BYTES),
+                        contentType: derived.contentType,
+                        extension: derived.extension,
+                    }
+                } finally {
+                    clearTimeout(timer)
+                }
+            }
         )
-
-        if (!derived.isImage) {
-            return skipped(
-                `The cover URL returned ${derived.contentType || "an unknown type"} instead of an image.`
-            )
-        }
-
-        buffer = await readBodyWithLimit(response, MAX_ARTWORK_BYTES)
-        contentType = derived.contentType
-        extension = derived.extension
     } catch (error) {
         const message =
             error instanceof Error
@@ -183,9 +214,15 @@ export const downloadArtworkForItem = async (
                     : error.message
                 : "The cover download failed."
         return skipped(message)
-    } finally {
-        clearTimeout(timer)
     }
+
+    if (!outcome.ok) {
+        return skipped(outcome.reason)
+    }
+
+    const buffer = outcome.buffer
+    const contentType = outcome.contentType
+    const extension = outcome.extension
 
     if (!buffer.length) {
         return skipped("The cover download returned an empty file.")

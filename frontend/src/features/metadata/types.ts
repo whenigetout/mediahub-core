@@ -99,7 +99,74 @@ export type LookupResponse = {
     code: string
     itemId: string | null
     candidates: LookupCandidate[]
-    errors: Array<{ provider: string; providerLabel: string; message: string }>
+    errors: Array<{
+        provider: string
+        providerLabel: string
+        message: string
+        /** "rate-limited" means this source is paused and was skipped on purpose. */
+        kind?: "rate-limited" | "error"
+        /** Epoch millis when a cooling-down source is expected back. */
+        resumesAt?: number | null
+    }>
+}
+
+/**
+ * How the backend is pacing its requests to the metadata sites.
+ *
+ * The editor shows this so a slow batch is never a mystery: each source has a
+ * gap between requests, a source that answered 403/429 is paused, and the
+ * estimate says how long a code takes with the current pace.
+ */
+export type RateLimitProvider = {
+    id: string
+    label: string
+    enabled: boolean
+    baseUrl: string
+    /** Requests one successful lookup costs. */
+    callsPerLookup?: number | null
+    /** The gap between requests at normal speed. */
+    minIntervalMs?: number | null
+    /** The gap actually in force (temporary fast mode divides it). */
+    effectiveIntervalMs?: number | null
+    /** Set while the source is held back after a 403/429. */
+    coolingDownUntil: number | null
+    blockReason: string | null
+    lastStatus: number | null
+    requestCount: number
+}
+
+export type RateLimitBucket = {
+    key: string
+    label: string
+    minIntervalMs: number
+    effectiveIntervalMs: number
+    nextAllowedAt: number | null
+    blockedUntil: number | null
+    blockReason: string | null
+    lastStatus: number | null
+    lastRequestAt: number | null
+    requestCount: number
+}
+
+export type RateLimitOverview = {
+    cooldownMs: number
+    defaultIntervalMs: number
+    imageIntervalMs: number
+    boost: {
+        active: boolean
+        factor: number
+        expiresAt: number | null
+        remainingMs: number
+        maxMs: number
+    }
+    buckets: RateLimitBucket[]
+    providers: RateLimitProvider[]
+    enabledProviderCount: number
+    /** Worst case for one code: every enabled source is asked, in order. */
+    perCodeMsWorst: number
+    /** Best case: the first enabled source answers. */
+    perCodeMsBest: number
+    sequentialBatch: boolean
 }
 
 export type ArtworkResult = {
@@ -209,6 +276,51 @@ export type FetchApplyResponse = {
     job: FetchJob
 }
 
+/**
+ * The one-click jobs the browse tab runs over a selection. "artwork" only
+ * downloads covers; "metadata" fills the empty fields too.
+ */
+export type SelectionOperation = "artwork" | "metadata"
+
+export type SelectionResultStatus =
+    | "saved"
+    | "skipped"
+    | "already-has"
+    | "no-code"
+    | "not-found"
+    | "failed"
+
+export type SelectionResult = {
+    itemId: string
+    filename: string
+    relativePath: string
+    status: SelectionResultStatus
+    code: string | null
+    appliedFields: EditableField[]
+    artworkPath: string | null
+    detail: string
+}
+
+export type SelectionJob = {
+    jobId: string
+    status: "idle" | "queued" | "running" | "completed" | "failed" | "cancelled"
+    operation: SelectionOperation
+    totalItems: number
+    processedItems: number
+    savedCount: number
+    skippedCount: number
+    noCodeCount: number
+    notFoundCount: number
+    failedCount: number
+    overwriteExisting: boolean
+    minConfidence: number
+    startedAt: string | null
+    finishedAt: string | null
+    currentItem: string | null
+    error: string | null
+    results: SelectionResult[]
+}
+
 export type ExcludeResponse = {
     updatedItems: number
     affectedItemIds: string[]
@@ -228,7 +340,7 @@ export type EditorSummary = {
     excludedItems: number
     possibleNonJavItems: number
     javMissingArtworkItems: number
-    providers: Array<{ id: string; label: string; enabled: boolean; baseUrl: string }>
+    providers: RateLimitProvider[]
     mergeValueCounts: Record<MergeableField, number>
     recentChanges: Array<{
         id: string
@@ -275,6 +387,42 @@ export const MISSING_FIELD_LABELS: Record<MissingField, string> = {
     runtime: "Runtime",
     plot: "Plot",
     thumbnail: "Artwork",
+}
+
+/** "45s" / "12 min" / "1.5 h", for showing how long a batch will take. */
+export const formatWait = (ms: number) => {
+    const seconds = Math.max(0, Math.round(ms / 1000))
+    if (seconds < 60) {
+        return `${seconds}s`
+    }
+
+    const minutes = Math.round(seconds / 60)
+    if (minutes < 60) {
+        return `${minutes} min`
+    }
+
+    const hours = minutes / 60
+    return `${hours < 10 ? hours.toFixed(1) : Math.round(hours)} h`
+}
+
+/**
+ * How long a batch of `items` will take at the current pace.
+ *
+ * The range matters: the fast end is "the first source answers", the slow end is
+ * "every enabled source is asked". Both are honest, so the UI shows both.
+ */
+export const estimateBatchWait = (overview: RateLimitOverview | null, items: number) => {
+    if (!overview || items <= 0 || !overview.perCodeMsBest) {
+        return null
+    }
+
+    return {
+        bestMs: overview.perCodeMsBest * items,
+        worstMs: overview.perCodeMsWorst * items,
+        label: `${formatWait(overview.perCodeMsBest * items)} to ${formatWait(
+            overview.perCodeMsWorst * items
+        )}`,
+    }
 }
 
 export const MISSING_FIELD_ORDER: MissingField[] = [

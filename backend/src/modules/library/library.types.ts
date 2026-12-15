@@ -1,5 +1,6 @@
 export type LibrarySearchParams = {
     q?: string
+    alternatives?: string[]
     actress?: string
     tag?: string
     includeTags?: string[]
@@ -87,7 +88,7 @@ export type NaturalLanguageSearchResponse = {
 }
 
 export type AiSearchStatus = {
-    provider: "ollama"
+    provider: "ollama" | "openrouter" | "deepseek"
     configured: boolean
     available: boolean
     model: string | null

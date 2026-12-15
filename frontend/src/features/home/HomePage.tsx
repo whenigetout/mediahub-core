@@ -40,6 +40,7 @@ const idleScanJob: LibraryScanJobStatus = {
 }
 
 type FiltersState = {
+    alternatives?: string[]
     actress: string
     studio: string
     code: string
@@ -287,6 +288,9 @@ export const HomePage = () => {
             }
 
             params.set("limit", String(nextFilters.pageSize))
+            if (nextFilters.alternatives?.length && nextQuery === debouncedQuery) {
+                params.set("alternatives", nextFilters.alternatives.join(","))
+            }
             params.set("offset", String((nextPage - 1) * nextFilters.pageSize))
 
             const response = await fetch(`/api/library/search?${params.toString()}`, {
@@ -492,6 +496,7 @@ export const HomePage = () => {
     const applyParsedSearch = (
         parsed: Partial<{
             q: string
+            alternatives: string[]
             actress: string
             studio: string
             code: string
@@ -509,6 +514,7 @@ export const HomePage = () => {
             ...defaultFilters,
             ...filters,
             actress: parsed.actress ?? "",
+            alternatives: parsed.alternatives,
             studio: parsed.studio ?? "",
             code: parsed.code ?? "",
             metadataStatus: parsed.metadataStatus ?? "",
@@ -644,6 +650,7 @@ export const HomePage = () => {
             applyParsedSearch(
                 {
                     q: payload.parsed.q,
+                    alternatives: payload.parsed.alternatives,
                     actress: payload.parsed.actress,
                     studio: payload.parsed.studio,
                     code: payload.parsed.code,
@@ -1128,7 +1135,10 @@ export const HomePage = () => {
                         <div style={styles.searchRow}>
                             <SearchBar
                                 query={query}
-                                onQueryChange={setQuery}
+                                onQueryChange={(value) => {
+                                    setQuery(value)
+                                    setFilters(current => ({ ...current, alternatives: undefined }))
+                                }}
                                 onSearch={(value) => {
                                     setQuery(value)
                                     setDebouncedQuery(value)

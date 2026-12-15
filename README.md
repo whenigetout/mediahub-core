@@ -18,6 +18,7 @@ computer. There is no account, no cloud service, and no telemetry.
 - **Streams video in the browser** with HTTP range requests, so seeking works, plus thumbnail endpoints for the result cards.
 - **Fixes metadata from a dedicated editor**: filter by what is missing, edit any field, fetch metadata from JAV sources by the inferred product code, and merge actress, tag, or studio spellings across the whole library.
 - **Downloads missing artwork** from whichever source has a cover and saves it beside the video, with every write opt-in and every overwrite confirmed.
+- **Paces every request to the metadata sites**: one request at a time per source, a configurable gap, an automatic pause when a site answers 429/403, and a temporary fast mode that warns first.
 - **Keeps non-JAV files out of the way**: mark them once and they disappear from search, suggestions, merging, and fetches without being deleted.
 
 ## Quick start (one click)
@@ -69,7 +70,7 @@ The page has three tabs:
 
 | Tab | What it is for |
 | --- | --- |
-| Browse and edit | Counts at the top double as filters: press *Missing Artwork*, *Missing Code*, *Likely not JAV* or any other count to jump straight to those files. Filter by any combination of missing fields, tick rows, and act on the selection. |
+| Browse and edit | Counts at the top double as filters: press *Missing Artwork*, *Missing Code*, *Likely not JAV* or any other count to jump straight to those files. Filter by any combination of missing fields, tick rows, and act on the selection in one click. The page shows 25 rows by default; the *Per page* box switches to 50, 100 or 200, and the choice is remembered. |
 | Duplicates and merge | Group values that describe the same thing and rename them across the whole library in one action. |
 | Fetch missing | Guess a product code from the file name or title, look it up on the JAV sites, review the result, then apply it — a slice of the library or every matching file. |
 
@@ -94,8 +95,13 @@ title or file name. That rule drives the whole editor:
   the start of the file name"*. In the editor they appear as one-click chips above the code field,
   and a `*` marks a code your database already knows.
 - **Extract codes** in the browse tab writes those suggestions onto the selected files in one go.
-  It needs no network, asks for confirmation, and lists the codes it is about to write. Files
-  without a readable code are skipped.
+  It only writes onto files that have **no code in their metadata already** - a row that has a code
+  is never touched, even when the file name suggests a different one. The button says so, the
+  confirmation repeats it, and the result reports the split ("3 already had a code, 2 had no
+  readable code"). It needs no network, and files without a readable code are skipped.
+- The other two selection buttons are **Fetch all missing metadata** (look the code up and fill
+  every empty field, artwork included) and **Fetch artwork** (download covers only). Both work on
+  just the ticked rows and leave values that already exist alone unless overwrite is on.
 - Lookups only run for files that have a code or a convincing guess. A file with no code and no
   guess is reported as `no-code` instead of being searched for, so nothing is ever matched against
   an unrelated movie.
@@ -104,9 +110,13 @@ title or file name. That rule drives the whole editor:
 
 Artwork is the fastest win in the editor, and it is deliberately separate from the text fields:
 
-- **Fetch artwork** (in the editor, or *Artwork only* in the fetch tab) downloads the cover and
-  saves it next to the video as `<file name>.jpg`, exactly where a scan looks for artwork. The file
-  on disk is the durable part, so a later rescan rediscovers it.
+- **Fetch artwork** (in the editor, on a selection in the browse tab, or *Artwork only* in the fetch
+  tab) downloads the cover and saves it next to the video as `<file name>.jpg`, exactly where a scan
+  looks for artwork. The file on disk is the durable part, so a later rescan rediscovers it.
+- On a browse selection, *Fetch artwork* runs in the background over the ticked rows and reports
+  each outcome. By default it only touches files that have no artwork yet, and says how many were
+  skipped because they already have one. Tick *Replace existing artwork and fields* to refetch those
+  too.
 - The cover comes from whichever source actually has one. r18.dev has the best titles and romanised
   cast but often no cover, while JavDB and JavBus always carry one, so the editor pulls the image
   from them even when the text fields came from r18.dev.
@@ -117,10 +127,24 @@ Artwork is the fastest win in the editor, and it is deliberately separate from t
 
 ### Fixing a lot at once, safely
 
-The fetch tab works on a slice (20 files by default) or on **everything** that matches, and the job
-keeps running in the background with progress and a cancel button.
+There are two ways to fix a lot at once, and both run in the background with progress and a cancel
+button:
 
-Before anything is written you choose what may be touched:
+- From **Browse and edit**, tick rows and use the selection toolbar. *Fetch all missing metadata*
+  fills every empty field (artwork included) for exactly those rows, *Fetch artwork* downloads
+  covers only, and *Extract codes* writes the code already readable from the file name. The page
+  stays usable while the job runs, and each row's outcome is listed as *saved*, *skipped*,
+  *already has it*, *no code*, *not found* or *failed*.
+- From **Fetch missing**, run over a slice (20 files by default) or **everything** that matches,
+  review the proposals, then apply what looks right.
+
+On a browse selection, existing values are kept unless *Replace existing artwork and fields* is
+ticked. The confirmation dialog spells out how many selected rows already have artwork, and how many
+have a stored code versus a code guess. Both jobs also state how long they will take at the current
+pace, before and while they run, because the safe pace is genuinely slow: a 200-file artwork run is
+measured in tens of minutes, not seconds.
+
+In the fetch tab, before anything is written you choose what may be touched:
 
 - *Artwork only*, *Code only*, or any set of individual fields.
 - *Overwrite* stays off by default, so only empty fields are filled. Each row in the results list
@@ -144,14 +168,15 @@ If a file does not belong in a JAV library, mark it instead of deleting it:
 ### Fetching metadata
 
 A fetch is always two steps. Looking a code up never writes anything; the values only reach the
-database when you press **Apply** or **Save**. Three sources are queried in parallel and the
-answers are shown side by side, because they differ in useful ways:
+database when you press **Apply** or **Save**. In the editor, the configured sources are queried and
+the answers are shown side by side, because they differ in useful ways:
 
 | Source | Strengths | Notes |
 | --- | --- | --- |
 | `r18dev` | English titles and romanised actress names, which match how most rows are already stored | Sometimes behind bot protection; can answer 403 or 429. Reported as an error, never fatal. |
 | `javdb` | English tags, maker, release date, duration, female cast | The site switches language by region, so titles and names may come back in Japanese. |
 | `javbus` | Direct per-code pages with cast, genres, studio, runtime | Genres are in Chinese and the tag list is longer. |
+| `jav321` | A DMM mirror: cast, genres, studio, runtime, release date, and a cover image from DMM's CDN | Values are Japanese. One search request returns the whole detail page. |
 
 Because the sources disagree, **Apply** writes only the fields that are currently empty unless you
 switch on *Overwrite*, and each proposal can be expanded to change the source or edit the values
@@ -168,11 +193,48 @@ Configuration (all optional, in `backend/.env`):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `METADATA_PROVIDERS` | `r18dev,javdb,javbus` | Which sources to use, in priority order. Drop one to skip it. |
+| `METADATA_PROVIDERS` | `r18dev,javdb,javbus,jav321` | Which sources to use, in priority order. Drop one to skip it. |
 | `METADATA_TIMEOUT_MS` | `12000` | Per-request timeout. |
 | `METADATA_USER_AGENT` | a desktop Chrome string | Sent with every lookup. |
 | `METADATA_JAVBUS_COOKIE` | `existmag=mag; age=verified; dv=1` | JavBus redirects to an age check without it. |
 | `METADATA_JAVDB_COOKIE` | `over18=1; adult=1` | JavDB's age gate. |
+| `METADATA_RATE_R18DEV_MS` | `3000` | Gap between requests to r18.dev. |
+| `METADATA_RATE_JAVBUS_MS` | `5000` | Gap between requests to JavBus. |
+| `METADATA_RATE_JAVDB_MS` | `9000` | Gap between requests to JavDB, which needs two per code. |
+| `METADATA_RATE_JAV321_MS` | `5000` | Gap between requests to Jav321. |
+| `METADATA_RATE_IMAGE_MS` | `1500` | Gap between cover downloads from the same host. |
+| `METADATA_RATE_DEFAULT_MS` | `3000` | Gap for any source without its own setting. |
+| `METADATA_COOLDOWN_MS` | `900000` | How long a source is paused after a 403/429/5xx. Doubles if it keeps happening. |
+| `METADATA_BOOST_FACTOR` | `4` | Default speed-up for fast mode. |
+| `METADATA_BOOST_MAX_MS` | `3600000` | Longest a fast-mode window may last. |
+| `METADATA_BATCH_ALL_SOURCES` | `0` | `1` asks every source in batch runs instead of stopping at the first useful one. |
+
+### Staying under the sites' radar
+
+These sites ban an IP for a burst of requests, and a JavDB ban takes a long time to lift, so every
+outbound request is paced:
+
+- **One request per source at a time**, with a configurable gap between requests to the same source.
+  The defaults are deliberately slow: `r18dev` 3s, `javbus` and `jav321` 5s, `javdb` 9s. JavDB needs
+  a search plus a detail page, so one code there costs about 18s. Cover images are paced per host.
+- **Batch runs stop at the first source that has what they need** instead of asking every site for
+  every file, and artwork runs ask the cover-reliable sources first. A cover is usually one request.
+- A source that answers **429, 403 or a 5xx**, or that resets the connection, is **paused**: 15
+  minutes by default, doubling each time it happens again without a success in between. While a
+  source is paused it is not contacted at all - the other sources are used, and the editor shows
+  "paused until HH:MM" beside it. This is what turns a soft throttle into a short pause instead of a
+  permanent ban.
+- **Fast mode** ("Fetch faster for a while") divides every gap by 2, 4 or 8 for 5-15 minutes and
+  then switches itself off. It asks for confirmation first, because it is exactly what gets an IP
+  blocked. It never cancels a cooldown a site asked for, and there is a 250 ms floor per request
+  even at 8x.
+
+The editor shows the live pace and per-source state at the top, and every batch states how long it
+will take ("one code 3s to 31s, 25 files 1 min to 13 min"). The range is honest: the fast end means
+the first source had everything, the slow end means every source had to be asked.
+
+Cooldowns live in memory: restarting the backend clears them, which is also the quickest way to
+clear one by hand.
 
 Lookups are cached in the `metadata_provider_cache` table for 30 days; **Refresh** in the editor
 bypasses the cache for that one code.
@@ -490,9 +552,11 @@ else writes to them.
 
 **Cards show "No image"** — no artwork was found beside the file, or the item was indexed before the artwork existed. Re-scan after adding it.
 
+**A site started blocking this computer (JavDB, JavBus)** — the app paces every request, but a ban already in place has to expire on the site's side. What to do: leave that source alone for a few hours or a day, drop it from `METADATA_PROVIDERS` in the meantime (the other sources are used automatically), and do not turn on fast mode. If a request still draws a ban response, the app pauses that source on its own for 15 minutes, doubling each time, instead of retrying. A JavDB ban is usually tied to your IP and can last hours; signing in with a JavDB account cookie via `METADATA_JAVDB_COOKIE` often restores access sooner.
+
 **Some files will not play in the browser** — the API streams the original bytes with a per-extension content type, so playback depends on browser codec support (typically H.264/AAC in MP4). MKV/AVI files with other codecs may download or fail instead of playing.
 
-**The metadata editor finds nothing for a code** — the sites throttle and geo-block. r18.dev often answers 403 or 429, and JavBus shows an age-check page if its cookie stops working. The editor lists each provider's message under the search box; try another provider, reduce `METADATA_PROVIDERS`, or copy fresh cookies from a browser session into `METADATA_JAVBUS_COOKIE` / `METADATA_JAVDB_COOKIE`. Nothing is written unless you press Apply.
+**The metadata editor finds nothing for a code** — the sites throttle and geo-block. r18.dev often answers 403 or 429, and JavBus shows an age-check page if its cookie stops working. The editor lists each provider's message under the search box, and a source that answered 429/403 is shown as *paused until HH:MM* rather than being retried; the other sources were already tried automatically. Try another provider, wait for the pause to lift, reduce `METADATA_PROVIDERS`, or copy fresh cookies from a browser session into `METADATA_JAVBUS_COOKIE` / `METADATA_JAVDB_COOKIE`. Nothing is written unless you press Apply.
 
 **A fetched title or actress came back in Japanese** — that is the source, not a bug. r18.dev returns English titles and romanised names; JavDB and JavBus return them in Japanese, and JavBus genres are Chinese. Expand a proposal in **Fetch missing**, or use the source dropdown in **Browse and edit**, to pick the wording you want before applying.
 
@@ -554,3 +618,12 @@ If you are learning the codebase, these are the highest-value seams:
 
 Everything is typed end to end in TypeScript, so `npx tsc --noEmit` in `backend/` and
 `npm run lint` in `frontend/` are the fastest ways to catch mistakes.
+# Cloud AI search
+
+In the backend's local `.env`, set `AI_SEARCH_PROVIDER=openrouter`,
+`OPENROUTER_API_KEY`, and `AI_SEARCH_MODEL` to an OpenRouter model that supports JSON mode.
+For DeepSeek, set `AI_SEARCH_PROVIDER=deepseek` and `DEEPSEEK_API_KEY`.
+DeepSeek defaults to `deepseek-v4-flash` when `AI_SEARCH_MODEL` is omitted.
+Restart the backend and use **Ask Naturally**. This sends the entered query
+to the selected provider. The app matches the returned concepts and filters
+against local metadata. Keep API keys out of Git.

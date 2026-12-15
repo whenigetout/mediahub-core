@@ -239,6 +239,18 @@ const getOllamaTagsUrl = () => {
 }
 
 export const getAiSearchStatus = async (): Promise<AiSearchStatus> => {
+    const provider = process.env.AI_SEARCH_PROVIDER?.trim().toLowerCase()
+    if (provider === "openrouter" || provider === "deepseek") {
+        const model = process.env.AI_SEARCH_MODEL?.trim() || (provider === "deepseek" ? "deepseek-v4-flash" : null)
+        const key = provider === "openrouter" ? process.env.OPENROUTER_API_KEY : process.env.DEEPSEEK_API_KEY
+        const configured = Boolean(key?.trim() && model)
+        return {
+            provider, model, configured, available: configured, url: null,
+            message: configured
+                ? "Cloud provider configured. Credentials are checked when you run Ask Naturally."
+                : "Set the cloud provider key and model in backend/.env.",
+        }
+    }
     const model = process.env.OLLAMA_SEARCH_MODEL?.trim() ?? null
     const url = process.env.OLLAMA_SEARCH_URL?.trim() ?? DEFAULT_OLLAMA_URL
 
@@ -371,11 +383,63 @@ const maybeParseWithOllama = async (
     }
 }
 
+const parseWithCloud = async (input: string) => {
+    const provider = process.env.AI_SEARCH_PROVIDER?.trim().toLowerCase()
+    const key = provider === "openrouter" ? process.env.OPENROUTER_API_KEY : process.env.DEEPSEEK_API_KEY
+    const model = process.env.AI_SEARCH_MODEL?.trim() || (provider === "deepseek" ? "deepseek-v4-flash" : "")
+    const fail = (warning: string) => ({ parsed: null, aiUsed: false, warning })
+    if (provider !== "openrouter" && provider !== "deepseek") return fail("Unknown AI search provider.")
+    if (!key?.trim() || !model) return fail("Configure the AI provider key and model in backend/.env.")
+    const endpoint = provider === "openrouter"
+        ? "https://openrouter.ai/api/v1/chat/completions"
+        : "https://api.deepseek.com/chat/completions"
+    try {
+        const response = await fetch(endpoint, {
+            method: "POST",
+            headers: { Authorization: "Bearer " + key.trim(), "Content-Type": "application/json" },
+            signal: AbortSignal.timeout(20000),
+            body: JSON.stringify({
+                model,
+                response_format: { type: "json_object" },
+                max_tokens: 400,
+                ...(provider === "deepseek" ? { thinking: { type: "disabled" } } : {}),
+                messages: [
+                    { role: "system", content: 'Return JSON with q (short core theme), alternatives (up to five synonymous catalog phrases), and optional actress, yearFrom, yearTo, excludeTags. Omit vague intensity words and unrestricted performers. Example: {"q":"space travel","alternatives":["spaceflight","astronaut"]}.' },
+                    { role: "user", content: input },
+                ],
+            }),
+        })
+        if (!response.ok) return fail(`AI provider returned HTTP ${response.status}.`)
+        const payload = await response.json()
+        const value = JSON.parse(payload.choices[0].message.content)
+        const q = typeof value.q === "string" ? value.q.trim().slice(0, 120) : ""
+        if (!q) return fail("AI provider returned no usable theme.")
+        const terms = Array.isArray(value.alternatives)
+            ? value.alternatives.filter((term: unknown): term is string =>
+                typeof term === "string" && !!term.trim() && term.length <= 80).slice(0, 5)
+            : []
+        const parsed: LibrarySearchParams = {
+            q,
+            alternatives: terms,
+            actress: typeof value.actress === "string" ? value.actress.slice(0, 120) : undefined,
+            yearFrom: Number.isInteger(value.yearFrom) ? value.yearFrom : undefined,
+            yearTo: Number.isInteger(value.yearTo) ? value.yearTo : undefined,
+            excludeTags: Array.isArray(value.excludeTags)
+                ? value.excludeTags.filter((tag: unknown) => typeof tag === "string").slice(0, 8) : [],
+        }
+        return { parsed, aiUsed: true, warning: null }
+    } catch {
+        return fail("AI provider timed out or returned invalid JSON. Using local fallback.")
+    }
+}
+
 export const runNaturalLanguageSearch = async (
     fastify: FastifyInstance,
     input: string
 ): Promise<NaturalLanguageSearchResponse> => {
-    const aiAttempt = await maybeParseWithOllama(input)
+    const aiAttempt = process.env.AI_SEARCH_PROVIDER?.trim()
+        ? await parseWithCloud(input)
+        : await maybeParseWithOllama(input)
     const heuristicParsed = parseHeuristicQuery(input)
     const parsed = cleanParsedParams(aiAttempt.parsed ?? heuristicParsed)
 

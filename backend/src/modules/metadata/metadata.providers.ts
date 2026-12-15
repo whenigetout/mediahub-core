@@ -1,23 +1,39 @@
 /**
  * External metadata lookups.
  *
- * Three sources are supported, tried in the order set by METADATA_PROVIDERS:
+ * Four sources are supported, tried in the order set by METADATA_PROVIDERS:
  *
- *   javdb   - English tag vocabulary that matches what is already indexed in
- *             this library, plus maker, release date, and runtime. Markup is
- *             clean `panel-block` rows. Default first choice.
+ *   r18dev  - JSON endpoints, and the only source that reliably has English
+ *             titles and romanised cast names. Two URL shapes at most.
+ *   javdb   - English tag vocabulary, maker, release date, runtime. Needs a
+ *             search plus a detail page, and it is the quickest site to ban an
+ *             IP, so its request gap is the widest.
  *   javbus  - direct per-code pages with cast, genres, studio, and runtime.
  *             Needs an age-verification cookie, which is sent by default.
- *   r18dev  - JSON endpoints. Sometimes fronts a Cloudflare challenge and
- *             answers 403/429; its failures are reported per provider and never
- *             block the others.
+ *   jav321  - DMM mirror: one search POST returns the detail page, with cast,
+ *             genres, maker, runtime, release date, and a cover image.
  *
- * Nothing here writes to the database or the filesystem. Each provider fails
- * independently so a dead or throttled site cannot stop the editor or a batch
- * run, and so the UI can show exactly which source said what.
+ * Every outbound request is paced by metadata.ratelimit.ts: one request per
+ * source at a time, a configurable gap, and an automatic cooldown when a source
+ * answers 403/429. A source that is cooling down is skipped entirely and the
+ * others still run, so a throttled site degrades the result instead of stopping
+ * it - and, more importantly, instead of being hammered until the IP is banned.
+ *
+ * Nothing here writes to the database or the filesystem.
  */
 
 import { detectCode, normalizeCode } from "./metadata.codes"
+import {
+    getBucketSnapshot,
+    getEffectiveIntervalMs,
+    getMinIntervalMs,
+    getRateLimitSnapshot,
+    isRateLimitBlockedError,
+    noteBlockedByMessage,
+    noteResponse,
+    RateLimitBlockedError,
+    withRateLimit,
+} from "./metadata.ratelimit"
 import { normalizeValue as normalizeValueKey } from "./metadata.similarity"
 import {
     asText,
@@ -32,6 +48,8 @@ import {
 } from "./metadata.types"
 
 type ProviderContext = {
+    providerId: string
+    providerLabel: string
     timeoutMs: number
     userAgent: string
 }
@@ -47,6 +65,8 @@ type ProviderDefinition = {
     id: string
     label: string
     baseUrl: string
+    /** Network requests one successful lookup costs, used for time estimates. */
+    callsPerLookup: number
     lookup: (
         code: string,
         context: ProviderContext
@@ -359,36 +379,106 @@ const buildCandidate = (
     return candidate
 }
 
-const httpGet = async (
+/** ECONNRESET/ECONNREFUSED/EACCES from these hosts usually means "go away". */
+const isLikelyNetworkBlock = (error: unknown) => {
+    const code = (error as { cause?: { code?: string } })?.cause?.code
+    return code === "ECONNRESET" || code === "ECONNREFUSED" || code === "EACCES"
+}
+
+/**
+ * The single place every metadata request leaves through.
+ *
+ * The rate limiter waits for this source's turn, so requests to one site are
+ * serialised and spaced. A 403/429/5xx (or a reset connection) is recorded so
+ * the next attempt is held back, and the caller still gets a normal
+ * ProviderResponse for a plain HTTP error status.
+ */
+const requestWithRateLimit = (
+    url: string,
+    context: ProviderContext,
+    init: { method: "GET" | "POST"; body?: string; headers?: Record<string, string> }
+): Promise<ProviderResponse> =>
+    withRateLimit(context.providerId, context.providerLabel, async () => {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), context.timeoutMs)
+
+        try {
+            const response = await fetch(url, {
+                method: init.method,
+                body: init.body,
+                redirect: "follow",
+                signal: controller.signal,
+                headers: {
+                    "User-Agent": context.userAgent,
+                    Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9,ja;q=0.8",
+                    ...init.headers,
+                },
+            })
+
+            noteResponse(context.providerId, context.providerLabel, {
+                status: response.status,
+                retryAfter: response.headers.get("retry-after"),
+            })
+
+            const body = await response.text()
+            if (body.length > MAX_RESPONSE_BYTES) {
+                throw new Error("Response was larger than the 4 MB safety limit.")
+            }
+
+            return {
+                ok: response.ok,
+                status: response.status,
+                url: response.url || url,
+                body,
+            }
+        } catch (error) {
+            // A Cloudflare-style block sometimes arrives as a reset connection
+            // rather than a status code. Pause the source and say so plainly,
+            // because that is the shape an IP ban takes.
+            if (!isRateLimitBlockedError(error) && isLikelyNetworkBlock(error)) {
+                const code = (error as { cause?: { code?: string } }).cause?.code ?? "reset"
+                noteBlockedByMessage(
+                    context.providerId,
+                    context.providerLabel,
+                    `connection refused or reset (${code})`
+                )
+
+                const bucket = getBucketSnapshot(context.providerId)
+                if (bucket?.blockedUntil) {
+                    throw new RateLimitBlockedError(
+                        context.providerId,
+                        context.providerLabel,
+                        bucket.blockedUntil,
+                        bucket.blockReason
+                    )
+                }
+            }
+
+            throw error
+        } finally {
+            clearTimeout(timer)
+        }
+    })
+
+const httpGet = (
     url: string,
     context: ProviderContext,
     extraHeaders?: Record<string, string>
-): Promise<ProviderResponse> => {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), context.timeoutMs)
+): Promise<ProviderResponse> =>
+    requestWithRateLimit(url, context, { method: "GET", headers: extraHeaders })
 
-    try {
-        const response = await fetch(url, {
-            redirect: "follow",
-            signal: controller.signal,
-            headers: {
-                "User-Agent": context.userAgent,
-                Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9,ja;q=0.8",
-                ...extraHeaders,
-            },
-        })
-
-        const body = await response.text()
-        if (body.length > MAX_RESPONSE_BYTES) {
-            throw new Error("Response was larger than the 4 MB safety limit.")
-        }
-
-        return { ok: response.ok, status: response.status, url: response.url || url, body }
-    } finally {
-        clearTimeout(timer)
-    }
-}
+const httpPost = (
+    url: string,
+    form: string,
+    context: ProviderContext,
+    extraHeaders?: Record<string, string>
+): Promise<ProviderResponse> =>
+    requestWithRateLimit(url, context, {
+        method: "POST",
+        body: form,
+        headers: { "Content-Type": "application/x-www-form-urlencoded", ...extraHeaders },
+    })
 
 /* ------------------------------------------------------------------ *
  * JavDB
@@ -601,14 +691,171 @@ const lookupJavBus = async (
 }
 
 /* ------------------------------------------------------------------ *
+ * Jav321 (DMM mirror)
+ * ------------------------------------------------------------------ */
+
+const JAV321_SEARCH_URL = "https://en.jav321.com/search"
+
+/**
+ * DMM image URLs arrive as `http://pics.dmm.co.jp//digital/...`. Serve them
+ * over https, with a single slash, so the artwork downloader accepts them.
+ */
+const normalizeDmmImageUrl = (value: string | null | undefined) => {
+    if (!value) {
+        return null
+    }
+
+    const cleaned = value
+        .trim()
+        .replace(/^http:\/\//i, "https://")
+        .replace(/^(https?:\/\/[^/]+)\/+/, "$1/")
+
+    return cleaned || null
+}
+
+type Jav321Row = {
+    label: string
+    text: string | null
+    anchors: string[]
+}
+
+/** Reads the `Label: value` block out of a jav321 detail page. */
+const readJav321Rows = (html: string): Jav321Row[] => {
+    const block = html.match(
+        /<div[^>]*class="[^"]*col-md-9[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+    )?.[1]
+
+    if (!block) {
+        return []
+    }
+
+    return [
+        ...block.matchAll(/<b[^>]*>([^<]{1,40})<\/b>([\s\S]*?)(?=<b[^>]*>|$)/gi),
+    ].map((match) => ({
+        label: (stripHtml(match[1]) ?? "").toLowerCase(),
+        text: (stripHtml(match[2]) ?? "").replace(/^[\s:：]+/, "").trim() || null,
+        anchors: [...match[2].matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)]
+            .map((entry) => stripHtml(entry[1]))
+            .filter((value): value is string => Boolean(value)),
+    }))
+}
+
+const readJav321Plot = (html: string) =>
+    stripHtml(
+        html.match(
+            /<\/iframe>[\s\S]{0,200}?<div[^>]*class="[^"]*col-md-12[^"]*"[^>]*>([\s\S]{20,2000}?)<\/div>/i
+        )?.[1] ?? null
+    )
+
+/**
+ * Parses a jav321 detail page.
+ *
+ * Split out from the request so the markup handling is a pure function: the
+ * page shape is the only thing that can silently rot, and this is what proves
+ * it still reads the fields it claims to.
+ */
+export const parseJav321Detail = (
+    html: string,
+    options: { code: string; sourceUrl: string }
+): MetadataLookupCandidate | null => {
+    const normalizedCode = normalizeCode(options.code)
+    const headingHtml = html.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i)?.[1]
+
+    if (!headingHtml || !/panel-heading/i.test(html)) {
+        // The search answered with "not found" instead of a detail page.
+        return null
+    }
+
+    const title = stripHtml(headingHtml.replace(/<small[\s\S]*?<\/small>/i, ""))
+    if (!title) {
+        return null
+    }
+
+    const small = stripHtml(
+        headingHtml.match(/<small[^>]*>([\s\S]*?)<\/small>/i)?.[1] ?? null
+    )
+    const pageCode = small ? detectCode(small) : null
+
+    // A search can quietly land on a different movie; refuse the mismatch
+    // rather than writing the wrong metadata onto this file.
+    if (pageCode && normalizeCode(pageCode) !== normalizedCode) {
+        throw new Error(
+            `the top jav321 result was ${normalizeCode(pageCode)}, not ${normalizedCode}`
+        )
+    }
+
+    const rows = readJav321Rows(html)
+    const pick = (...labels: string[]) =>
+        rows.find((row) => labels.includes(row.label)) ?? null
+
+    const stars = pick("stars", "star", "actress", "actresses", "出演者")
+    const studio = pick("studio", "maker", "label", "メーカー")
+    const genres = pick("genre", "genres", "tag", "tags", "ジャンル")
+    const release = pick("release date", "released date", "date", "配信開始日")
+    const runtime = pick("play time", "runtime", "length", "収録時間")
+
+    return buildCandidate({ id: "jav321", label: "Jav321" }, normalizedCode, {
+        title,
+        studio: studio?.anchors[0] ?? studio?.text ?? null,
+        actresses: stars?.anchors ?? [],
+        tags: genres?.anchors ?? [],
+        plot: readJav321Plot(html),
+        year: parseYear(release?.text ?? null),
+        runtimeMinutes: parseRuntimeMinutes(runtime?.text ?? null),
+        releaseDate: release?.text ?? null,
+        coverUrl: normalizeDmmImageUrl(
+            html.match(/poster="([^"]+)"/i)?.[1] ??
+                html.match(
+                    /<div[^>]*class="[^"]*col-md-3[^"]*"[^>]*>[\s\S]{0,200}?<img[^>]*src="([^"]+)"/i
+                )?.[1] ??
+                null
+        ),
+        sourceUrl: options.sourceUrl,
+        language: "ja",
+    })
+}
+
+/**
+ * One POST returns the detail page itself (the search redirects to /video/...),
+ * so a lookup costs a single request - the cheapest of the four sources.
+ */
+const lookupJav321 = async (
+    code: string,
+    context: ProviderContext
+): Promise<MetadataLookupCandidate | null> => {
+    const normalizedCode = normalizeCode(code)
+    const response = await httpPost(
+        JAV321_SEARCH_URL,
+        `sn=${encodeURIComponent(normalizedCode)}`,
+        context,
+        { Referer: "https://en.jav321.com/" }
+    )
+
+    if (!response.ok) {
+        if (response.status === 404) {
+            return null
+        }
+
+        throw new Error(`HTTP ${response.status}`)
+    }
+
+    return parseJav321Detail(response.body, {
+        code: normalizedCode,
+        sourceUrl: response.url,
+    })
+}
+
+/* ------------------------------------------------------------------ *
  * r18.dev (JSON)
  * ------------------------------------------------------------------ */
 
-const R18_DETAIL_PATHS = [
-    "https://r18.dev/videos/vod/movies/detail/-/combined=%s/json",
-    "https://r18.dev/videos/vod/movies/detail/-/id=%s/json",
-    "https://r18.dev/videos/vod/movies/detail/-/dvd_id=%s/json",
-]
+/**
+ * Only the dvd_id shape resolves for the codes this app deals with; the
+ * combined/id shapes answer 404 for the same titles. Dropping them takes a
+ * lookup from up to six requests down to one in the normal case, which matters
+ * now that every request is paced.
+ */
+const R18_DETAIL_PATHS = ["https://r18.dev/videos/vod/movies/detail/-/dvd_id=%s/json"]
 
 type R18Payload = {
     title?: unknown
@@ -674,6 +921,12 @@ const lookupR18Dev = async (
             }
 
             if (!response.ok) {
+                if (response.status === 404) {
+                    // Not in the r18.dev catalog at all: not an error.
+                    lastError = "no matching item"
+                    continue
+                }
+
                 lastError =
                     response.status === 403
                         ? "r18.dev refused the request (HTTP 403, bot protection)"
@@ -750,19 +1003,29 @@ const PROVIDERS: ProviderDefinition[] = [
         id: "r18dev",
         label: "r18.dev",
         baseUrl: "https://r18.dev",
+        callsPerLookup: 1,
         lookup: lookupR18Dev,
     },
     {
         id: "javdb",
         label: "JavDB",
         baseUrl: "https://javdb.com",
+        callsPerLookup: 2,
         lookup: lookupJavDb,
     },
     {
         id: "javbus",
         label: "JavBus",
         baseUrl: "https://www.javbus.com",
+        callsPerLookup: 1,
         lookup: lookupJavBus,
+    },
+    {
+        id: "jav321",
+        label: "Jav321",
+        baseUrl: "https://en.jav321.com",
+        callsPerLookup: 1,
+        lookup: lookupJav321,
     },
 ]
 
@@ -786,12 +1049,70 @@ const getConfiguredProviderIds = () => {
 export const getProviderStatuses = (): MetadataProviderStatus[] => {
     const enabled = new Set(getConfiguredProviderIds())
 
-    return PROVIDERS.map((provider) => ({
-        id: provider.id,
-        label: provider.label,
-        enabled: enabled.has(provider.id),
-        baseUrl: provider.baseUrl,
-    }))
+    return PROVIDERS.map((provider) => {
+        const bucket = getBucketSnapshot(provider.id)
+
+        return {
+            id: provider.id,
+            label: provider.label,
+            enabled: enabled.has(provider.id),
+            baseUrl: provider.baseUrl,
+            callsPerLookup: provider.callsPerLookup,
+            // Before the first request there is no bucket yet, so fall back to
+            // the configured pace rather than reporting "unknown".
+            minIntervalMs: bucket?.minIntervalMs ?? getMinIntervalMs(provider.id),
+            effectiveIntervalMs:
+                bucket?.effectiveIntervalMs ?? getEffectiveIntervalMs(provider.id),
+            coolingDownUntil: bucket?.blockedUntil ?? null,
+            blockReason: bucket?.blockReason ?? null,
+            lastStatus: bucket?.lastStatus ?? null,
+            requestCount: bucket?.requestCount ?? 0,
+        }
+    })
+}
+
+export type MetadataRateLimitOverview = {
+    providers: MetadataProviderStatus[]
+    enabledProviderCount: number
+    /** Worst case for one code: every enabled source is asked, in order. */
+    perCodeMsWorst: number
+    /** Best case: the first enabled source answers. */
+    perCodeMsBest: number
+    /** True when batch runs stop at the first source that has what is needed. */
+    sequentialBatch: boolean
+} & ReturnType<typeof getRateLimitSnapshot>
+
+/**
+ * Everything the UI needs to explain pace and estimate a wait: the limiter's
+ * live state plus the provider list.
+ */
+export const getMetadataRateLimitOverview = (): MetadataRateLimitOverview => {
+    const snapshot = getRateLimitSnapshot()
+    const providers = getProviderStatuses()
+    const batchAllSources = process.env.METADATA_BATCH_ALL_SOURCES === "1"
+
+    const usable = providers.filter(
+        (provider) => provider.enabled && !provider.coolingDownUntil
+    )
+
+    const perProviderMs = (provider: MetadataProviderStatus) =>
+        (provider.effectiveIntervalMs ?? snapshot.defaultIntervalMs) *
+        Math.max(provider.callsPerLookup ?? 1, 1)
+
+    // The estimate assumes this batch never asks fast mode to skip a cooldown,
+    // and that a cooling-down source comes back; both are what the UI promises.
+    const measured = usable.length ? usable : providers.filter((p) => p.enabled)
+
+    return {
+        ...snapshot,
+        providers,
+        enabledProviderCount: providers.filter((provider) => provider.enabled).length,
+        perCodeMsWorst: measured.reduce((total, provider) => total + perProviderMs(provider), 0),
+        perCodeMsBest: measured.length
+            ? Math.min(...measured.map(perProviderMs))
+            : 0,
+        sequentialBatch: !batchAllSources,
+    }
 }
 
 export type ProviderLookupOutcome = {
@@ -800,15 +1121,29 @@ export type ProviderLookupOutcome = {
 }
 
 /**
- * Queries every enabled provider for one code, in parallel. A provider that
- * returns nothing contributes no candidate; a provider that throws contributes
- * an error entry and the other providers still run.
+ * Looks one code up across the configured sources.
+ *
+ * Without `stopWhen` every enabled source is asked in parallel - that is the
+ * manual lookup in the editor, where the point is to compare the sources side
+ * by side. A provider that returns nothing contributes no candidate; a provider
+ * that throws contributes an error entry and the others still run.
+ *
+ * Batch runs pass `stopWhen` instead, which asks the sources one at a time and
+ * stops at the first that already has what is needed. That is both faster and
+ * the single most effective way to stay under a site's radar.
  */
 export const lookupMetadataByCode = async (
     code: string,
     options?: {
         providers?: string[]
         onCandidate?: (candidate: MetadataLookupCandidate) => void
+        /** Batch mode: stop once a candidate satisfies this. */
+        stopWhen?: (candidate: MetadataLookupCandidate) => boolean
+        /**
+         * Batch mode: try these source ids first. Only reorders the enabled
+         * sources, so it can never re-enable one the user turned off.
+         */
+        preferredOrder?: string[]
     }
 ): Promise<ProviderLookupOutcome> => {
     const normalizedCode = normalizeCode(code)
@@ -821,38 +1156,88 @@ export const lookupMetadataByCode = async (
             : configuredOrder.includes(provider.id)
     )
 
-    const context: ProviderContext = {
-        timeoutMs: getTimeoutMs(),
-        userAgent: getUserAgent(),
-    }
-
     const candidates: MetadataLookupCandidate[] = []
     const errors: MetadataLookupProviderError[] = []
 
-    await Promise.all(
-        enabled.map(async (provider) => {
-            try {
-                const candidate = await provider.lookup(normalizedCode, context)
-                if (candidate) {
-                    candidates.push(candidate)
-                    options?.onCandidate?.(candidate)
-                }
-            } catch (error) {
-                const message =
-                    error instanceof Error
-                        ? error.name === "AbortError"
-                            ? `timed out after ${context.timeoutMs} ms`
-                            : error.message
-                        : "unknown provider error"
+    const contextFor = (provider: ProviderDefinition): ProviderContext => ({
+        providerId: provider.id,
+        providerLabel: provider.label,
+        timeoutMs: getTimeoutMs(),
+        userAgent: getUserAgent(),
+    })
 
-                errors.push({
-                    provider: provider.id,
-                    providerLabel: provider.label,
-                    message,
-                })
+    const toError = (
+        provider: ProviderDefinition,
+        error: unknown,
+        context: ProviderContext
+    ): MetadataLookupProviderError => {
+        if (isRateLimitBlockedError(error)) {
+            return {
+                provider: provider.id,
+                providerLabel: provider.label,
+                message: error.message,
+                kind: "rate-limited",
+                resumesAt: error.resumesAt,
             }
-        })
-    )
+        }
+
+        const message =
+            error instanceof Error
+                ? error.name === "AbortError"
+                    ? `timed out after ${context.timeoutMs} ms`
+                    : error.message
+                : "unknown provider error"
+
+        return {
+            provider: provider.id,
+            providerLabel: provider.label,
+            message,
+            kind: "error",
+            resumesAt: getBucketSnapshot(provider.id)?.blockedUntil ?? null,
+        }
+    }
+
+    const queryOne = async (provider: ProviderDefinition) => {
+        const context = contextFor(provider)
+
+        try {
+            const candidate = await provider.lookup(normalizedCode, context)
+            if (candidate) {
+                candidates.push(candidate)
+                options?.onCandidate?.(candidate)
+            }
+
+            return candidate
+        } catch (error) {
+            errors.push(toError(provider, error, context))
+            return null
+        }
+    }
+
+    if (options?.stopWhen) {
+        const rank = new Map(
+            (options.preferredOrder ?? []).map((id, index) => [id.toLowerCase(), index])
+        )
+        const ordered = rank.size
+            ? [...enabled].sort(
+                  (left, right) =>
+                      (rank.get(left.id) ?? 99) - (rank.get(right.id) ?? 99)
+              )
+            : enabled
+
+        for (const provider of ordered) {
+            const candidate = await queryOne(provider)
+            if (candidate && options.stopWhen(candidate)) {
+                break
+            }
+        }
+    } else {
+        await Promise.all(
+            enabled.map(async (provider) => {
+                await queryOne(provider)
+            })
+        )
+    }
 
     // Configured order decides which source the batch flow prefers.
     candidates.sort(

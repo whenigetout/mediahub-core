@@ -4,17 +4,23 @@ import {
     applyFetchResults,
     applyLookupCandidate,
     cancelFetchJob,
+    cancelSelectionJob,
+    disableFastMode,
+    enableFastMode,
     fetchCurrentFetchJob,
+    fetchCurrentSelectionJob,
     fetchEditorItem,
     fetchEditorItems,
     fetchEditorSummary,
     fetchMergeableValues,
+    fetchRateLimitOverview,
     findDuplicateValues,
     lookupMetadata,
     runMerge,
     saveEditorItem,
     setExcludedItems,
     startFetchJob,
+    startSelectionJob,
 } from "./metadata.service"
 import {
     EditableMetadataField,
@@ -24,6 +30,7 @@ import {
     MetadataItemQuery,
     MetadataLookupCandidate,
     MetadataMissingField,
+    MetadataSelectionOperation,
     MetadataUpdateInput,
 } from "./metadata.types"
 
@@ -147,6 +154,28 @@ const parseUpdateInput = (body: Record<string, unknown>): MetadataUpdateInput =>
 
 export async function metadataRoutes(fastify: FastifyInstance) {
     fastify.get("/metadata/summary", async () => fetchEditorSummary(fastify))
+
+    fastify.get("/metadata/ratelimit", async () => fetchRateLimitOverview())
+
+    fastify.post("/metadata/ratelimit/boost", async (request) => {
+        const body = (request.body ?? {}) as Record<string, unknown>
+
+        // Off unless asked for: the safe pace is the default.
+        if (body.enabled === false) {
+            return disableFastMode()
+        }
+
+        return enableFastMode({
+            minutes:
+                typeof body.minutes === "number" && Number.isFinite(body.minutes)
+                    ? body.minutes
+                    : undefined,
+            factor:
+                typeof body.factor === "number" && Number.isFinite(body.factor)
+                    ? body.factor
+                    : undefined,
+        })
+    })
 
     fastify.get("/metadata/items", async (request) => {
         const query = request.query as Record<string, string | undefined>
@@ -391,6 +420,39 @@ export async function metadataRoutes(fastify: FastifyInstance) {
     })
 
     fastify.get("/metadata/fetch/current", async () => fetchCurrentFetchJob())
+
+    fastify.post("/metadata/bulk", async (request, reply) => {
+        const body = (request.body ?? {}) as Record<string, unknown>
+        const itemIds = asStringArray(body.itemIds, "itemIds") ?? []
+
+        if (!itemIds.length) {
+            return reply
+                .code(400)
+                .send({ message: "At least one itemId is required." })
+        }
+
+        const operation: MetadataSelectionOperation =
+            body.operation === "metadata" ? "metadata" : "artwork"
+
+        return reply.code(202).send(
+            startSelectionJob(fastify, {
+                itemIds,
+                operation,
+                overwriteExisting: body.overwriteExisting === true,
+                minConfidence:
+                    typeof body.minConfidence === "number"
+                        ? body.minConfidence
+                        : body.minConfidence
+                          ? Number.parseFloat(String(body.minConfidence))
+                          : undefined,
+                applyFields: parseEditableFields(body.applyFields),
+            })
+        )
+    })
+
+    fastify.get("/metadata/bulk/current", async () => fetchCurrentSelectionJob())
+
+    fastify.post("/metadata/bulk/cancel", async () => cancelSelectionJob())
 
     fastify.post("/metadata/fetch/apply", async (request) => {
         const body = (request.body ?? {}) as MetadataFetchApplyInput

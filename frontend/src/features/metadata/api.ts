@@ -16,6 +16,9 @@ import {
     MetadataDraft,
     MetadataItem,
     MissingField,
+    RateLimitOverview,
+    SelectionJob,
+    SelectionOperation,
     ValueListResponse,
 } from "./types"
 
@@ -87,6 +90,16 @@ export type ItemQuery = {
 
 export const metadataApi = {
     summary: () => requestJson<EditorSummary>("/summary"),
+
+    /** Live pacing state: per-source gaps, cooldowns, and the wait estimate. */
+    rateLimit: () => requestJson<RateLimitOverview>("/ratelimit"),
+
+    /**
+     * Turns the temporary fast mode on or off. The backend expires it by
+     * itself, so the UI never has to remember to switch it back.
+     */
+    setFastMode: (input: { enabled: boolean; minutes?: number; factor?: number }) =>
+        postJson<RateLimitOverview>("/ratelimit/boost", input),
 
     items: (query: ItemQuery) => {
         const params = new URLSearchParams()
@@ -183,6 +196,19 @@ export const metadataApi = {
         minConfidence?: number
         overwriteExisting?: boolean
     }) => postJson<BulkActionResponse>("/apply-codes", input),
+
+    /** Runs artwork or full-metadata fetching over a hand-picked selection. */
+    startSelection: (input: {
+        itemIds: string[]
+        operation: SelectionOperation
+        overwriteExisting?: boolean
+        minConfidence?: number
+        applyFields?: EditableField[]
+    }) => postJson<SelectionJob>("/bulk", input),
+
+    selectionJob: () => requestJson<SelectionJob>("/bulk/current"),
+
+    cancelSelection: () => postJson<SelectionJob>("/bulk/cancel", {}),
 }
 
 export type { ArtworkResult }

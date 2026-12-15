@@ -108,6 +108,8 @@ export async function libraryRoutes(fastify: FastifyInstance) {
 
         const params: LibrarySearchParams = {
             q: query.q,
+            alternatives: typeof query.alternatives === "string"
+                ? query.alternatives.slice(0, 500).split(",").slice(0, 5) : undefined,
             actress: query.actress,
             tag: query.tag,
             includeTags: query.includeTags

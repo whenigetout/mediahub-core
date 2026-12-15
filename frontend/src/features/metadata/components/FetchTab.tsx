@@ -13,13 +13,17 @@ import {
     MISSING_FIELD_ORDER,
     MetadataDraft,
     MissingField,
+    RateLimitOverview,
     candidateToDraft,
+    estimateBatchWait,
     isDraftEmpty,
 } from "../types"
 import { ChipEditor } from "./ChipEditor"
 
 type Props = {
     onItemsChanged: () => void
+    /** The live fetch pace, used to say how long a batch will take. */
+    rateLimit: RateLimitOverview | null
 }
 
 type Override = {
@@ -79,7 +83,7 @@ const statusStyle = (status: FetchJob["proposals"][number]["status"]) =>
  * provider or edit the values first, because sources disagree about language and
  * about which fields are worth keeping.
  */
-export const FetchTab = ({ onItemsChanged }: Props) => {
+export const FetchTab = ({ onItemsChanged, rateLimit }: Props) => {
     const [missingField, setMissingField] = useState<MissingField>("code")
     const [limit, setLimit] = useState(20)
     const [allFiles, setAllFiles] = useState(false)
@@ -119,6 +123,17 @@ export const FetchTab = ({ onItemsChanged }: Props) => {
         const timer = setInterval(() => void refreshJob(), 1500)
         return () => clearInterval(timer)
     }, [running, refreshJob])
+
+    // Before a run, the honest answer is "up to this many files". While it runs,
+    // the remaining count converts straight into a wait.
+    const plannedItems = allFiles ? 0 : limit
+    const startEta = estimateBatchWait(rateLimit, plannedItems)
+    const remainingEta = running
+        ? estimateBatchWait(rateLimit, Math.max(job.totalItems - job.processedItems, 0))
+        : null
+    const coolingProviders = (rateLimit?.providers ?? []).filter(
+        (provider) => provider.coolingDownUntil
+    )
 
     const start = async () => {
         setBusy(true)
@@ -436,6 +451,23 @@ export const FetchTab = ({ onItemsChanged }: Props) => {
                     Include files that are no longer on disk
                 </label>
 
+                <div style={{ ...styles.row, marginTop: "8px" }}>
+                    {coolingProviders.length ? (
+                        <span style={styles.badgeWarn}>
+                            {coolingProviders.map((provider) => provider.label).join(", ")}{" "}
+                            {coolingProviders.length === 1 ? "is" : "are"} paused after a rate
+                            limit; the other sources are used
+                        </span>
+                    ) : null}
+                    {startEta ? (
+                        <span style={styles.itemMeta}>
+                            At the current safe pace, up to {limit} file{limit === 1 ? "" : "s"}{" "}
+                            take about {startEta.label}. Requests are spaced per source so the
+                            sites do not block this IP.
+                        </span>
+                    ) : null}
+                </div>
+
                 <div style={{ ...styles.row, marginTop: "10px" }}>
                     <span style={styles.statLabel}>Quick starts</span>
                     <button
@@ -513,6 +545,9 @@ export const FetchTab = ({ onItemsChanged }: Props) => {
                           (job.remainingItems
                               ? `${job.remainingItems} more still missing this field.`
                               : "")}
+                    {remainingEta
+                        ? ` About ${remainingEta.label} left at the current pace.`
+                        : ""}
                 </p>
                 {job.currentItem ? (
                     <p style={styles.pathLine}>current: {job.currentItem}</p>

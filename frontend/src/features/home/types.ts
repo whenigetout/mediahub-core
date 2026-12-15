@@ -23,6 +23,7 @@ export type LibraryItem = {
 
 export type SearchParams = {
     q?: string
+    alternatives?: string[]
     actress?: string
     tag?: string
     includeTags?: string[]
@@ -119,7 +120,7 @@ export type BackendStatusResponse = {
         message: string
     }
     ai: {
-        provider: "ollama"
+        provider: "ollama" | "openrouter" | "deepseek"
         configured: boolean
         available: boolean
         model: string | null

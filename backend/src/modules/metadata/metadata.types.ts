@@ -192,6 +192,10 @@ export type MetadataLookupProviderError = {
     provider: string
     providerLabel: string
     message: string
+    /** "rate-limited" means this source is paused and was skipped on purpose. */
+    kind?: "rate-limited" | "error"
+    /** When a cooling-down source is expected back, as epoch millis. */
+    resumesAt?: number | null
 }
 
 export type MetadataLookupResult = {
@@ -215,6 +219,17 @@ export type MetadataProviderStatus = {
     label: string
     enabled: boolean
     baseUrl: string
+    /** Requests one successful lookup costs, used for the wait estimate. */
+    callsPerLookup?: number
+    /** The configured gap between requests to this source. */
+    minIntervalMs?: number | null
+    /** The gap in force right now (temporary fast mode divides it). */
+    effectiveIntervalMs?: number | null
+    /** Set while the source is held back after a 403/429. */
+    coolingDownUntil?: number | null
+    blockReason?: string | null
+    lastStatus?: number | null
+    requestCount?: number
 }
 
 export type MetadataFetchProposalStatus =
@@ -315,6 +330,71 @@ export type MetadataBulkActionResult = {
     updatedItems: number
     affectedItemIds: string[]
     skipped: Array<{ itemId: string; reason: string }>
+}
+
+/* ------------------------------------------------------------------ *
+ * Selection job: run a fetch over a hand-picked set of rows
+ * ------------------------------------------------------------------ */
+
+/**
+ * The two one-click jobs the browse tab can run over a selection.
+ * "artwork" only downloads covers; "metadata" fills the fields too.
+ */
+export type MetadataSelectionOperation = "artwork" | "metadata"
+
+export type MetadataSelectionResultStatus =
+    /** Something was written: a cover, fields, or both. */
+    | "saved"
+    /** Nothing was written on purpose (already present, or no values returned). */
+    | "skipped"
+    /** The file already has the field and overwrite was off. */
+    | "already-has"
+    /** No stored code and no convincing guess in the name or title. */
+    | "no-code"
+    /** The code was looked up but no provider had the requested data. */
+    | "not-found"
+    /** The lookup or download threw. */
+    | "failed"
+
+export type MetadataSelectionResult = {
+    itemId: string
+    filename: string
+    relativePath: string
+    status: MetadataSelectionResultStatus
+    code: string | null
+    /** Which fields a metadata run wrote. Artwork is reported separately. */
+    appliedFields: EditableMetadataField[]
+    artworkPath: string | null
+    detail: string
+}
+
+export type MetadataSelectionJobStatus = {
+    jobId: string
+    status: "idle" | "queued" | "running" | "completed" | "failed" | "cancelled"
+    operation: MetadataSelectionOperation
+    totalItems: number
+    processedItems: number
+    savedCount: number
+    skippedCount: number
+    noCodeCount: number
+    notFoundCount: number
+    failedCount: number
+    overwriteExisting: boolean
+    minConfidence: number
+    startedAt: string | null
+    finishedAt: string | null
+    currentItem: string | null
+    error: string | null
+    results: MetadataSelectionResult[]
+}
+
+export type MetadataSelectionJobInput = {
+    itemIds: string[]
+    operation: MetadataSelectionOperation
+    overwriteExisting?: boolean
+    minConfidence?: number
+    /** Which fields a "metadata" run may write. Defaults to every field. */
+    applyFields?: EditableMetadataField[]
 }
 
 export type MetadataEditorSummary = {

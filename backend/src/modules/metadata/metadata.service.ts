@@ -3,10 +3,12 @@ import { randomUUID } from "crypto"
 import { downloadArtworkForItem } from "./metadata.artwork"
 import { normalizeCode } from "./metadata.codes"
 import {
+    getMetadataRateLimitOverview,
     getProviderStatuses,
     lookupMetadataByCode,
     ProviderLookupOutcome,
 } from "./metadata.providers"
+import { startBoost, stopBoost } from "./metadata.ratelimit"
 import {
     countItemsForFetch,
     getEditorItem,
@@ -43,18 +45,24 @@ import {
     MetadataMergeInput,
     MetadataMergeResult,
     MetadataMissingField,
+    MetadataSelectionJobInput,
+    MetadataSelectionJobStatus,
+    MetadataSelectionResult,
     MetadataUpdateInput,
     MetadataValueListResult,
 } from "./metadata.types"
 
 const CACHE_MAX_AGE_DAYS = 30
-const FETCH_RATE_LIMIT_MS = 250
 const DEFAULT_MIN_CONFIDENCE = 0.35
 
-const delay = (ms: number) =>
-    new Promise<void>((resolve) => {
-        setTimeout(resolve, ms)
-    })
+/**
+ * Cover-reliable sources first.
+ *
+ * r18.dev has the best text but frequently no jacket image, so an artwork run
+ * that starts there pays a request for nothing. These two always carry a cover,
+ * which makes an artwork lookup a single request in the common case.
+ */
+const ARTWORK_PROVIDER_PREFERENCE = ["javbus", "jav321", "javdb", "r18dev"]
 
 /* ------------------------------------------------------------------ *
  * Summary, browsing, editing
@@ -214,7 +222,16 @@ export const runMerge = (
 const lookupWithCache = async (
     fastify: FastifyInstance,
     code: string,
-    options?: { providers?: string[]; refresh?: boolean }
+    options?: {
+        providers?: string[]
+        refresh?: boolean
+        /**
+         * Batch mode: stop once a source already has what the caller needs.
+         * A cached answer satisfies this without any network request at all.
+         */
+        stopWhen?: (candidate: MetadataLookupCandidate) => boolean
+        preferredOrder?: string[]
+    }
 ): Promise<ProviderLookupOutcome> => {
     const normalized = normalizeCode(code)
     const statuses = getProviderStatuses()
@@ -241,18 +258,29 @@ const lookupWithCache = async (
         }
     }
 
+    const order = new Map(statuses.map((status, index) => [status.id, index]))
+    const sortCandidates = (candidates: MetadataLookupCandidate[]) =>
+        [...candidates].sort(
+            (left, right) =>
+                (order.get(left.provider) ?? 99) - (order.get(right.provider) ?? 99)
+        )
+
+    // A provider cache hit that already satisfies the request is enough; there
+    // is no reason to spend a network request to confirm it.
+    if (options?.stopWhen && cached.some(options.stopWhen)) {
+        return { candidates: sortCandidates(cached), errors: [] }
+    }
+
     const fetched = providersNeedingNetwork.length
         ? await lookupMetadataByCode(normalized, {
               providers: providersNeedingNetwork,
               onCandidate: (candidate) => writeCachedCandidate(fastify, candidate),
+              stopWhen: options?.stopWhen,
+              preferredOrder: options?.preferredOrder,
           })
         : { candidates: [], errors: [] }
 
-    const order = new Map(statuses.map((status, index) => [status.id, index]))
-    const candidates = [...cached, ...fetched.candidates].sort(
-        (left, right) =>
-            (order.get(left.provider) ?? 99) - (order.get(right.provider) ?? 99)
-    )
+    const candidates = sortCandidates([...cached, ...fetched.candidates])
 
     return { candidates, errors: fetched.errors }
 }
@@ -366,6 +394,31 @@ const pickArtworkCandidate = (
  * Which answer best fills the field the person asked for. Asking for artwork
  * should not select a source that has none, and so on for every other field.
  */
+const candidateHasField = (
+    missingField: MetadataMissingField,
+    candidate: MetadataLookupCandidate
+) => {
+    switch (missingField) {
+        case "thumbnail":
+            return hasCover(candidate)
+        case "plot":
+            return Boolean(candidate.plot?.trim())
+        case "actress":
+            return candidate.actresses.length > 0
+        case "studio":
+            return Boolean(candidate.studio?.trim())
+        case "year":
+            return candidate.year !== null
+        case "runtime":
+            return candidate.runtimeMinutes !== null
+        case "title":
+            return Boolean(candidate.title?.trim())
+        case "code":
+        default:
+            return candidate.fieldsFound.length > 0
+    }
+}
+
 const preferredCandidateFor = (
     missingField: MetadataMissingField,
     candidates: MetadataLookupCandidate[]
@@ -374,29 +427,10 @@ const preferredCandidateFor = (
         return null
     }
 
-    const has = (candidate: MetadataLookupCandidate) => {
-        switch (missingField) {
-            case "thumbnail":
-                return hasCover(candidate)
-            case "plot":
-                return Boolean(candidate.plot?.trim())
-            case "actress":
-                return candidate.actresses.length > 0
-            case "studio":
-                return Boolean(candidate.studio?.trim())
-            case "year":
-                return candidate.year !== null
-            case "runtime":
-                return candidate.runtimeMinutes !== null
-            case "title":
-                return Boolean(candidate.title?.trim())
-            case "code":
-            default:
-                return candidate.fieldsFound.length > 0
-        }
-    }
-
-    return candidates.find(has) ?? candidates[0]
+    return (
+        candidates.find((candidate) => candidateHasField(missingField, candidate)) ??
+        candidates[0]
+    )
 }
 
 const FIELD_IS_EMPTY: Record<
@@ -707,7 +741,15 @@ export const startFetchJob = (
                 }
 
                 try {
-                    const outcome = await lookupWithCache(fastify, chosenCode)
+                    // Stop at the first source that has the field we are after:
+                    // asking all four for every file is what gets an IP banned.
+                    const outcome = await lookupWithCache(fastify, chosenCode, {
+                        stopWhen: (entry) => candidateHasField(missingField, entry),
+                        preferredOrder:
+                            missingField === "thumbnail"
+                                ? ARTWORK_PROVIDER_PREFERENCE
+                                : undefined,
+                    })
                     const candidate = preferredCandidateFor(
                         missingField,
                         outcome.candidates
@@ -761,10 +803,6 @@ export const startFetchJob = (
                     processedItems: index,
                     ...summarizeProposals(proposals),
                     proposals,
-                }
-
-                if (index < items.length) {
-                    await delay(FETCH_RATE_LIMIT_MS)
                 }
             }
 
@@ -986,4 +1024,477 @@ export const applySuggestedCodes = (
         affectedItemIds,
         skipped,
     }
+}
+
+/* ------------------------------------------------------------------ *
+ * Selection job: artwork or every missing field, for a hand-picked set
+ * ------------------------------------------------------------------ */
+
+/**
+ * The fields a "fetch all missing metadata" run may write, in the order the
+ * editor shows them. Artwork is included on purpose: a cover is metadata too,
+ * and the point of the button is one click that fills whatever is empty.
+ */
+const SELECTION_FIELDS: EditableMetadataField[] = [
+    "title",
+    "code",
+    "artwork",
+    "studio",
+    "actresses",
+    "tags",
+    "plot",
+    "year",
+    "runtimeMinutes",
+]
+
+const idleSelectionJob = (): MetadataSelectionJobStatus => ({
+    jobId: "idle",
+    status: "idle",
+    operation: "artwork",
+    totalItems: 0,
+    processedItems: 0,
+    savedCount: 0,
+    skippedCount: 0,
+    noCodeCount: 0,
+    notFoundCount: 0,
+    failedCount: 0,
+    overwriteExisting: false,
+    minConfidence: DEFAULT_MIN_CONFIDENCE,
+    startedAt: null,
+    finishedAt: null,
+    currentItem: null,
+    error: null,
+    results: [],
+})
+
+let currentSelectionJob: MetadataSelectionJobStatus = idleSelectionJob()
+let cancelSelectionRequested = false
+
+export const fetchCurrentSelectionJob = () => currentSelectionJob
+
+export const cancelSelectionJob = () => {
+    if (
+        currentSelectionJob.status === "running" ||
+        currentSelectionJob.status === "queued"
+    ) {
+        cancelSelectionRequested = true
+    }
+
+    return currentSelectionJob
+}
+
+/* ------------------------------------------------------------------ *
+ * Request pacing, and the temporary fast mode
+ * ------------------------------------------------------------------ */
+
+/** Live pacing state: per-source gaps, cooldowns, and the wait estimate. */
+export const fetchRateLimitOverview = () => getMetadataRateLimitOverview()
+
+/**
+ * Temporarily shortens the gaps between requests.
+ *
+ * This is the escape hatch for "I want these twenty files now". It expires on
+ * its own, and it deliberately does not cancel a cooldown a site asked for -
+ * fast mode raises our own pace, it never ignores a 429.
+ */
+export const enableFastMode = (input?: { minutes?: number; factor?: number }) => {
+    startBoost(input)
+    return getMetadataRateLimitOverview()
+}
+
+export const disableFastMode = () => {
+    stopBoost()
+    return getMetadataRateLimitOverview()
+}
+
+const summarizeSelection = (results: MetadataSelectionResult[]) => ({
+    savedCount: results.filter((entry) => entry.status === "saved").length,
+    skippedCount: results.filter(
+        (entry) => entry.status === "skipped" || entry.status === "already-has"
+    ).length,
+    noCodeCount: results.filter((entry) => entry.status === "no-code").length,
+    notFoundCount: results.filter((entry) => entry.status === "not-found").length,
+    failedCount: results.filter((entry) => entry.status === "failed").length,
+})
+
+/**
+ * Which answer fills the most of the fields we care about.
+ *
+ * The batch fetch job picks a source per missing field; "fill everything" has no
+ * single field to prefer, so it takes the answer that covers the most. Ties keep
+ * provider priority because candidates arrive already ordered.
+ */
+const bestCandidateForFields = (
+    wanted: EditableMetadataField[],
+    candidates: MetadataLookupCandidate[]
+): MetadataLookupCandidate | null => {
+    if (!candidates.length) {
+        return null
+    }
+
+    const score = (candidate: MetadataLookupCandidate) =>
+        wanted.reduce((total, field) => {
+            switch (field) {
+                case "title":
+                    return total + (candidate.title?.trim() ? 1 : 0)
+                case "code":
+                    return total + (candidate.code?.trim() ? 1 : 0)
+                case "studio":
+                    return total + (candidate.studio?.trim() ? 1 : 0)
+                case "artwork":
+                    return total + (hasCover(candidate) ? 1 : 0)
+                case "actresses":
+                    return total + (candidate.actresses.length ? 1 : 0)
+                case "tags":
+                    return total + (candidate.tags.length ? 1 : 0)
+                case "runtimeMinutes":
+                    return total + (candidate.runtimeMinutes !== null ? 1 : 0)
+                case "year":
+                    return total + (candidate.year !== null ? 1 : 0)
+                case "plot":
+                    return total + (candidate.plot?.trim() ? 1 : 0)
+                default:
+                    return total
+            }
+        }, 0)
+
+    return candidates.reduce(
+        (best, candidate) => (score(candidate) > score(best) ? candidate : best),
+        candidates[0]
+    )
+}
+
+/**
+ * Runs one of the browse tab's one-click jobs over an explicit set of rows.
+ *
+ * This is deliberately separate from the whole-library fetch job: the person
+ * already picked the files, so there is nothing to review and nothing to stage -
+ * the only question is whether existing values may be replaced, and that is the
+ * caller's `overwriteExisting`.
+ */
+export const startSelectionJob = (
+    fastify: FastifyInstance,
+    input: MetadataSelectionJobInput
+): MetadataSelectionJobStatus => {
+    if (
+        currentSelectionJob.status === "running" ||
+        currentSelectionJob.status === "queued"
+    ) {
+        return currentSelectionJob
+    }
+
+    const operation = input.operation === "metadata" ? "metadata" : "artwork"
+    const overwriteExisting = Boolean(input.overwriteExisting)
+    const minConfidence = input.minConfidence ?? DEFAULT_MIN_CONFIDENCE
+    const wantedFields = input.applyFields?.length ? input.applyFields : SELECTION_FIELDS
+
+    // "Enough" for a fill-everything run: a source that already has every field
+    // we would write. Until one does, the next source is worth a request.
+    const satisfiesWantedFields = (candidate: MetadataLookupCandidate) => {
+        const fields = candidateToFields(candidate)
+        return wantedFields.every((field) =>
+            field === "artwork"
+                ? hasCover(candidate)
+                : !isFieldEmptyInCandidate(fields, field)
+        )
+    }
+
+    const items: MetadataEditorItem[] = []
+    for (const itemId of input.itemIds ?? []) {
+        const item = getEditorItem(fastify, itemId)
+        if (item) {
+            items.push(item)
+        }
+    }
+
+    cancelSelectionRequested = false
+    currentSelectionJob = {
+        ...idleSelectionJob(),
+        jobId: randomUUID(),
+        status: "queued",
+        operation,
+        totalItems: items.length,
+        overwriteExisting,
+        minConfidence,
+        startedAt: new Date().toISOString(),
+        results: [],
+    }
+
+    void (async () => {
+        currentSelectionJob = { ...currentSelectionJob, status: "running" }
+        const results: MetadataSelectionResult[] = []
+
+        const publish = () => {
+            currentSelectionJob = {
+                ...currentSelectionJob,
+                processedItems: results.length,
+                ...summarizeSelection(results),
+                results,
+            }
+        }
+
+        const push = (entry: MetadataSelectionResult) => {
+            results.push(entry)
+            publish()
+        }
+
+        try {
+            for (let index = 0; index < items.length; index += 1) {
+                if (cancelSelectionRequested) {
+                    currentSelectionJob = {
+                        ...currentSelectionJob,
+                        status: "cancelled",
+                        finishedAt: new Date().toISOString(),
+                        currentItem: null,
+                        processedItems: results.length,
+                        ...summarizeSelection(results),
+                        results,
+                    }
+                    return
+                }
+
+                const item = items[index]
+                currentSelectionJob = {
+                    ...currentSelectionJob,
+                    currentItem: item.filename,
+                    processedItems: results.length,
+                }
+
+                const existingCode = item.code?.trim() ? normalizeCode(item.code) : null
+                const base: MetadataSelectionResult = {
+                    itemId: item.id,
+                    filename: item.filename,
+                    relativePath: item.relativePath,
+                    status: "skipped",
+                    code: existingCode,
+                    appliedFields: [],
+                    artworkPath: null,
+                    detail: "",
+                }
+
+                if (item.isExcluded) {
+                    push({
+                        ...base,
+                        status: "skipped",
+                        detail: "Marked as not a JAV video.",
+                    })
+                    continue
+                }
+
+                if (operation === "artwork" && item.thumbnailPath && !overwriteExisting) {
+                    push({
+                        ...base,
+                        status: "already-has",
+                        detail: "Already has artwork. Turn on overwrite to replace it.",
+                    })
+                    continue
+                }
+
+                // Nothing to do for a file that already has every field we would
+                // write, so skip it without asking the sites about it. This uses
+                // the same emptiness test the apply step uses, so the two agree.
+                if (operation === "metadata" && !overwriteExisting) {
+                    const nothingMissing = wantedFields.every(
+                        (field) => !FIELD_IS_EMPTY[field](item)
+                    )
+
+                    if (nothingMissing) {
+                        push({
+                            ...base,
+                            status: "already-has",
+                            detail: "Nothing on this file is missing.",
+                        })
+                        continue
+                    }
+                }
+
+                const inferred = item.inferredCodes.filter(
+                    (candidate) => candidate.confidence >= minConfidence
+                )
+                const chosenCode = existingCode ?? inferred[0]?.code ?? null
+
+                if (!chosenCode) {
+                    push({
+                        ...base,
+                        status: "no-code",
+                        detail:
+                            "No code on this file, and none could be read from its name or title.",
+                    })
+                    continue
+                }
+
+                const chosen = { ...base, code: chosenCode }
+
+                try {
+                    // Batch runs stop at the first source that has what we need
+                    // instead of asking every configured site for every file.
+                    const outcome = await lookupWithCache(fastify, chosenCode, {
+                        stopWhen:
+                            operation === "artwork"
+                                ? (entry) => hasCover(entry)
+                                : satisfiesWantedFields,
+                        preferredOrder:
+                            operation === "artwork"
+                                ? ARTWORK_PROVIDER_PREFERENCE
+                                : undefined,
+                    })
+
+                    if (operation === "artwork") {
+                        const preferred = preferredCandidateFor(
+                            "thumbnail",
+                            outcome.candidates
+                        )
+                        const source = preferred
+                            ? pickArtworkCandidate(preferred, outcome.candidates)
+                            : null
+
+                        if (!source?.coverUrl?.trim()) {
+                            push({
+                                ...chosen,
+                                status: "not-found",
+                                detail: outcome.candidates.length
+                                    ? "No source returned a cover image for this code."
+                                    : "No provider answered for this code.",
+                            })
+                        } else {
+                            const artwork = await downloadArtworkForItem(
+                                fastify,
+                                item,
+                                source.coverUrl,
+                                { overwrite: overwriteExisting }
+                            )
+
+                            if (artwork.saved) {
+                                push({
+                                    ...chosen,
+                                    status: "saved",
+                                    artworkPath: artwork.path,
+                                    detail: `Cover saved from ${source.providerLabel}.`,
+                                })
+                            } else {
+                                push({
+                                    ...chosen,
+                                    status: "skipped",
+                                    detail:
+                                        artwork.skippedReason ??
+                                        "The artwork was not saved.",
+                                })
+                            }
+                        }
+                        continue
+                    }
+
+                    const candidate = bestCandidateForFields(
+                        wantedFields,
+                        outcome.candidates
+                    )
+
+                    if (!candidate) {
+                        push({
+                            ...chosen,
+                            status: "not-found",
+                            detail: outcome.errors.length
+                                ? outcome.errors
+                                      .map(
+                                          (entry) =>
+                                              `${entry.providerLabel}: ${entry.message}`
+                                      )
+                                      .join(" | ")
+                                : "No provider returned metadata for this code.",
+                        })
+                        continue
+                    }
+
+                    const filtered = filterFieldsForItem(
+                        candidateToFields(candidate),
+                        item,
+                        { overwriteExisting, requestedFields: wantedFields }
+                    )
+                    const wantsArtwork =
+                        wantedFields.includes("artwork") &&
+                        (overwriteExisting || !item.thumbnailPath)
+                    const artworkSource = wantsArtwork
+                        ? pickArtworkCandidate(candidate, outcome.candidates)
+                        : null
+                    const artwork = wantsArtwork
+                        ? await downloadArtworkForItem(
+                              fastify,
+                              item,
+                              artworkSource?.coverUrl ?? "",
+                              { overwrite: overwriteExisting }
+                          )
+                        : null
+
+                    if (!filtered.appliedFields.length && !artwork?.saved) {
+                        push({
+                            ...chosen,
+                            status: "skipped",
+                            detail:
+                                artwork?.skippedReason ??
+                                "Everything the provider returned is already present.",
+                        })
+                    } else {
+                        if (filtered.appliedFields.length) {
+                            updateItemMetadata(
+                                fastify,
+                                item.id,
+                                filtered.applied,
+                                { source: candidate.provider, action: "fetch" }
+                            )
+                        }
+
+                        const parts: string[] = []
+                        if (filtered.appliedFields.length) {
+                            parts.push(`filled ${filtered.appliedFields.join(", ")}`)
+                        }
+                        if (artwork?.saved) {
+                            parts.push("saved artwork")
+                        }
+
+                        push({
+                            ...chosen,
+                            status: "saved",
+                            appliedFields: filtered.appliedFields,
+                            artworkPath: artwork?.saved ? artwork.path : null,
+                            detail: `${parts.join(" and ")} from ${candidate.providerLabel}.`,
+                        })
+                    }
+                } catch (error) {
+                    push({
+                        ...chosen,
+                        status: "failed",
+                        detail:
+                            error instanceof Error ? error.message : "The fetch failed.",
+                    })
+                }
+            }
+
+            currentSelectionJob = {
+                ...currentSelectionJob,
+                status: "completed",
+                finishedAt: new Date().toISOString(),
+                currentItem: null,
+                processedItems: results.length,
+                ...summarizeSelection(results),
+                results,
+            }
+        } catch (error) {
+            currentSelectionJob = {
+                ...currentSelectionJob,
+                status: "failed",
+                finishedAt: new Date().toISOString(),
+                currentItem: null,
+                error: error instanceof Error ? error.message : "The job failed.",
+                ...summarizeSelection(results),
+                results,
+            }
+        } finally {
+            if (results.some((entry) => entry.status === "saved")) {
+                invalidateCodeKnowledge()
+                invalidateDuplicateCache()
+            }
+        }
+    })()
+
+    return currentSelectionJob
 }

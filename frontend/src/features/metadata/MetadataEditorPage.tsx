@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { BrowseTab, FetchTab, MergeTab } from "./components"
+import { BrowseTab, FetchTab, MergeTab, RateLimitPanel } from "./components"
 import { metadataApi } from "./api"
 import { styles } from "./styles"
 import {
@@ -9,6 +9,7 @@ import {
     EditorSummary,
     MISSING_FIELD_LABELS,
     MissingField,
+    RateLimitOverview,
 } from "./types"
 
 type Tab = "browse" | "merge" | "fetch"
@@ -36,6 +37,7 @@ export const MetadataEditorPage = () => {
     const [browseRequest, setBrowseRequest] = useState<BrowseRequest | null>(null)
     const [requestCounter, setRequestCounter] = useState(0)
     const [error, setError] = useState("")
+    const [rateLimit, setRateLimit] = useState<RateLimitOverview | null>(null)
 
     const refreshSummary = useCallback(async () => {
         try {
@@ -55,6 +57,27 @@ export const MetadataEditorPage = () => {
         const timer = setTimeout(() => void refreshSummary(), 0)
         return () => clearTimeout(timer)
     }, [refreshSummary])
+
+    const refreshRateLimit = useCallback(async () => {
+        try {
+            setRateLimit(await metadataApi.rateLimit())
+        } catch {
+            // The pace panel is informative; a failed poll is not worth an error.
+        }
+    }, [])
+
+    // Cooldowns and fast mode change on their own, so the panel is kept fresh.
+    // It is one cheap in-memory read, so polling is preferable to a stale panel.
+    useEffect(() => {
+        // Deferred by a tick, like the summary above, so the effect never sets
+        // state during the render pass.
+        const initial = setTimeout(() => void refreshRateLimit(), 0)
+        const timer = setInterval(() => void refreshRateLimit(), 15_000)
+        return () => {
+            clearTimeout(initial)
+            clearInterval(timer)
+        }
+    }, [refreshRateLimit])
 
     const handleItemsChanged = () => {
         setSummaryKey((current) => current + 1)
@@ -182,6 +205,8 @@ export const MetadataEditorPage = () => {
                 </div>
             ) : null}
 
+            <RateLimitPanel overview={rateLimit} onChanged={refreshRateLimit} />
+
             {summary ? (
                 <div style={styles.panel}>
                     <div style={styles.row}>
@@ -189,11 +214,24 @@ export const MetadataEditorPage = () => {
                         {summary.providers.map((provider) => (
                             <span
                                 key={provider.id}
-                                style={provider.enabled ? styles.badgeInfo : styles.badge}
-                                title={provider.baseUrl}
+                                style={
+                                    !provider.enabled
+                                        ? styles.badge
+                                        : provider.coolingDownUntil
+                                          ? styles.badgeWarn
+                                          : styles.badgeInfo
+                                }
+                                title={
+                                    provider.coolingDownUntil
+                                        ? `${provider.baseUrl} - paused until ${new Date(
+                                              provider.coolingDownUntil
+                                          ).toLocaleTimeString()} (${provider.blockReason ?? "rate limited"})`
+                                        : provider.baseUrl
+                                }
                             >
                                 {provider.label}
                                 {provider.enabled ? "" : " (disabled)"}
+                                {provider.coolingDownUntil ? " (paused)" : ""}
                             </span>
                         ))}
                         <span style={styles.itemMeta}>
@@ -227,12 +265,15 @@ export const MetadataEditorPage = () => {
                     summaryRefreshKey={summaryKey}
                     onItemsChanged={handleItemsChanged}
                     request={browseRequest}
+                    rateLimit={rateLimit}
                 />
             ) : null}
 
             {tab === "merge" ? <MergeTab onItemsChanged={handleItemsChanged} /> : null}
 
-            {tab === "fetch" ? <FetchTab onItemsChanged={handleItemsChanged} /> : null}
+            {tab === "fetch" ? (
+                <FetchTab onItemsChanged={handleItemsChanged} rateLimit={rateLimit} />
+            ) : null}
         </main>
     )
 }

@@ -568,6 +568,7 @@ export const EditorPanel = ({ item, onSaved, onSelectItem }: Props) => {
                         {lookup.errors.map((entry) => (
                             <span key={`${entry.provider}-${entry.message}`}>
                                 <strong>{entry.providerLabel}</strong>: {entry.message}
+                                {entry.kind === "rate-limited" ? " (paused)" : ""}
                             </span>
                         ))}
                     </div>
