@@ -62,6 +62,15 @@ const initializeSchema = (db: Database.Database) => {
             FOREIGN KEY(library_root_id) REFERENCES library_root (id)
         );
 
+        CREATE TABLE IF NOT EXISTS watch_stats (
+            item_id TEXT PRIMARY KEY,
+            position_seconds REAL NOT NULL,
+            watched_seconds REAL NOT NULL,
+            completions INTEGER NOT NULL,
+            last_watched_at TEXT NOT NULL,
+            FOREIGN KEY(item_id) REFERENCES library_item(id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS metadata_change_log (
             id TEXT PRIMARY KEY,
             item_id TEXT,

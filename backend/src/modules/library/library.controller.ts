@@ -47,6 +47,40 @@ const getContentType = (filePath: string) => {
 }
 
 export async function libraryRoutes(fastify: FastifyInstance) {
+    fastify.get<{ Params: { id: string } }>("/library/items/:id/watch", async request =>
+        fastify.db.prepare("SELECT * FROM watch_stats WHERE item_id = ?").get(request.params.id) ?? null
+    )
+
+    fastify.post<{
+        Params: { id: string }
+        Body: { position: number; seconds: number; completed: boolean }
+    }>("/library/items/:id/watch", {
+        schema: {
+            body: {
+                type: "object",
+                required: ["position", "seconds", "completed"],
+                properties: {
+                    position: { type: "number", minimum: 0 },
+                    seconds: { type: "number", minimum: 0, maximum: 60 },
+                    completed: { type: "boolean" },
+                },
+            },
+        },
+    }, async (request, reply) => {
+        const { id } = request.params
+        if (!fetchLibraryItem(fastify, id)) return reply.code(404).send({ message: "Item not found." })
+        const { position, seconds, completed } = request.body
+        fastify.db.prepare(`
+            INSERT INTO watch_stats VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(item_id) DO UPDATE SET
+                position_seconds = excluded.position_seconds,
+                watched_seconds = watched_seconds + excluded.watched_seconds,
+                completions = completions + excluded.completions,
+                last_watched_at = excluded.last_watched_at
+        `).run(id, position, seconds, Number(completed))
+        return { saved: true }
+    })
+
     fastify.get("/library/roots", async () => {
         return {
             roots: fetchConfiguredRoots(fastify),

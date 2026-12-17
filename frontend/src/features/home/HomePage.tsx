@@ -1,5 +1,7 @@
 "use client"
 
+import { LibraryPlayer } from "./LibraryPlayer"
+
 import { useEffect, useMemo, useState, useTransition } from "react"
 import { HomeFeed, SearchBar } from "./components"
 import {
@@ -1220,10 +1222,9 @@ export const HomePage = () => {
                             {selectedVideo ? (
                                 <>
                                     <div style={styles.playerFrame}>
-                                        <video
+                                        <LibraryPlayer
                                             key={selectedVideo.id}
-                                            controls
-                                            preload="metadata"
+                                            id={selectedVideo.id}
                                             src={`${backendOrigin}/api/library/items/${selectedVideo.id}/stream`}
                                             style={styles.video}
                                         />
