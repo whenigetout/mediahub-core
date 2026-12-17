@@ -82,8 +82,13 @@ echo.
 
 rem --- 2. dependencies ----------------------------------------------
 echo [2/5] Checking project dependencies...
+set "BACKEND_RUN=npm run dev"
 call :ensure_deps "backend" "%BACKEND_DIR%"
 if errorlevel 1 goto :fatal
+if "%DRY_RUN%"=="0" (
+    call :check_backend_runtime
+    if errorlevel 1 goto :fatal
+)
 call :ensure_deps "frontend" "%FRONTEND_DIR%"
 if errorlevel 1 goto :fatal
 echo.
@@ -98,7 +103,7 @@ if not errorlevel 1 (
         echo   [dry] would start: npm run dev  ^(inside %BACKEND_DIR%^)
     ) else (
         echo   [..] Starting the backend in a new minimized window...
-        start "MediaHub Backend" /min /d "%BACKEND_DIR%" cmd /k npm run dev
+        start "MediaHub Backend" /min /d "%BACKEND_DIR%" cmd /k !BACKEND_RUN!
         echo   [..] Waiting for the API to answer ^(up to %WAIT_SECONDS% seconds^)...
         call :wait_for_url "%BACKEND_HEALTH%" %WAIT_SECONDS%
         if errorlevel 1 (
@@ -187,6 +192,26 @@ echo Launcher stopped. Fix the problem above, then run this file again.
 echo.
 pause
 exit /b 1
+
+:check_backend_runtime
+pushd "%BACKEND_DIR%"
+node -e "new (require('better-sqlite3'))(':memory:').close()" >NUL 2>&1
+if not errorlevel 1 (
+    popd
+    exit /b 0
+)
+
+echo   [..] SQLite could not load under system Node. Checking Node 22...
+call npx --yes --package=node@22 node -e "new (require('better-sqlite3'))(':memory:').close()"
+if errorlevel 1 (
+    popd
+    echo   [X] SQLite could not load with either Node runtime.
+    exit /b 1
+)
+popd
+set "BACKEND_RUN=npx --yes --package=node@22 node node_modules/ts-node/dist/bin.js src/server.ts"
+echo   [ok] Backend will use Node 22
+exit /b 0
 
 rem --- install dependencies for one project -------------------------
 :ensure_deps
