@@ -515,7 +515,7 @@ export const searchLibrary = (
     fastify: FastifyInstance,
     params: LibrarySearchParams
 ): LibrarySearchResult => {
-    const limit = Math.min(Math.max(params.limit ?? 24, 1), 100)
+    const limit = params.all ? -1 : Math.min(Math.max(params.limit ?? 24, 1), 100)
     const offset = Math.max(params.offset ?? 0, 0)
     const whereClauses = ["is_available = 1"]
     const values: Array<string | number> = []
@@ -706,7 +706,7 @@ export const searchLibrary = (
                 (${relevanceSql}) AS relevance_score
             FROM library_item
             ${whereSql}
-            ORDER BY ${sortSql}
+            ORDER BY ${sortSql}, id ASC
             LIMIT ?
             OFFSET ?
             `

@@ -2,7 +2,7 @@
 
 import { LibraryPlayer } from "./LibraryPlayer"
 
-import { useEffect, useMemo, useState, useTransition } from "react"
+import { useEffect, useMemo, useRef, useState, useTransition } from "react"
 import { HomeFeed, SearchBar } from "./components"
 import {
     BackendStatusResponse,
@@ -105,6 +105,12 @@ export const HomePage = () => {
     const [backendStatus, setBackendStatus] = useState<BackendStatusResponse | null>(null)
     const [presetName, setPresetName] = useState("")
     const [naturalInput, setNaturalInput] = useState("")
+    const [queue, setQueue] = useState<LibraryItem[]>([])
+    const [queueIndex, setQueueIndex] = useState(0)
+    const [queueVersion, setQueueVersion] = useState(0)
+    const [queueMessage, setQueueMessage] = useState("")
+    const queueRequest = useRef(0)
+    const searchRequest = useRef(0)
     const [naturalMessage, setNaturalMessage] = useState("")
     const [isSearching, startSearchTransition] = useTransition()
     const [isScanning, startScanTransition] = useTransition()
@@ -232,6 +238,7 @@ export const HomePage = () => {
         setTotalResults(payload.total)
         setPage(nextPage)
         setSelectedVideo((current) => {
+            if (queue.length && current) return current
             if (current && payload.items.some((item) => item.id === current.id)) {
                 return payload.items.find((item) => item.id === current.id) ?? current
             }
@@ -249,17 +256,7 @@ export const HomePage = () => {
         )
     }
 
-    const runSearch = (
-        overrides?: Partial<FiltersState> & { query?: string; page?: number }
-    ) => {
-        const nextQuery = overrides?.query ?? debouncedQuery
-        const nextPage = overrides?.page ?? page
-        const nextFilters = {
-            ...filters,
-            ...overrides,
-        }
-
-        startSearchTransition(async () => {
+    const searchParams = (nextQuery: string, nextPage: number, nextFilters: FiltersState) => {
             const params = new URLSearchParams()
             if (nextQuery.trim()) {
                 params.set("q", nextQuery.trim())
@@ -294,15 +291,71 @@ export const HomePage = () => {
                 params.set("alternatives", nextFilters.alternatives.join(","))
             }
             params.set("offset", String((nextPage - 1) * nextFilters.pageSize))
+            return params
+    }
 
+    const runSearch = (
+        overrides?: Partial<FiltersState> & { query?: string; page?: number }
+    ) => {
+        const nextPage = overrides?.page ?? page
+        const requestId = ++searchRequest.current
+        startSearchTransition(async () => {
+            const params = searchParams(overrides?.query ?? debouncedQuery, nextPage, { ...filters, ...overrides })
             const response = await fetch(`/api/library/search?${params.toString()}`, {
                 cache: "no-store",
             })
             const payload = (await response.json()) as SearchResponse
 
-            setFilters(nextFilters)
+            if (!response.ok || requestId !== searchRequest.current) return
             applySearchResponse(payload, nextPage)
         })
+    }
+
+    useEffect(() => {
+        queueRequest.current++
+        setQueueMessage(current => current === "Building queue..." ? "" : current)
+    }, [query, filters, page])
+
+    const startQueue = async (all: boolean, shuffle: boolean) => {
+        const requestId = ++queueRequest.current
+        setQueueMessage("Building queue...")
+        const params = searchParams(query, query === debouncedQuery ? page : 1, filters)
+        if (all) {
+            params.set("all", "1")
+            params.set("offset", "0")
+        }
+        try {
+            const response = await fetch(`/api/library/search?${params}`, { cache: "no-store" })
+            if (!response.ok) throw new Error("Queue request failed")
+            const { items } = await response.json() as SearchResponse
+            if (requestId !== queueRequest.current) return
+            if (shuffle) {
+                for (let i = items.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1))
+                    const item = items[i]
+                    items[i] = items[j]
+                    items[j] = item
+                }
+            }
+            searchRequest.current++
+            setQueue(items)
+            setQueueVersion(value => value + 1)
+            setQueueIndex(0)
+            setSelectedVideo(items[0] ?? null)
+            setQueueMessage(items.length ? "" : "No matching videos to play.")
+        } catch {
+            if (requestId === queueRequest.current) setQueueMessage("Could not load the playback queue.")
+        }
+    }
+
+    const nextQueuedVideo = () => {
+        const next = queue[queueIndex + 1]
+        if (!next) {
+            setQueue([])
+            return
+        }
+        setQueueIndex(queueIndex + 1)
+        setSelectedVideo(next)
     }
 
     const runSuggestions = async (value: string) => {
@@ -1208,13 +1261,35 @@ export const HomePage = () => {
                             Next
                         </button>
                     </div>
+                    <div style={styles.chipWrap}>
+                        <button style={styles.chip} onClick={() => void startQueue(false, false)}>Play page</button>
+                        <button style={styles.chip} onClick={() => void startQueue(true, false)}>Play all results</button>
+                        <button style={styles.chip} onClick={() => void startQueue(false, true)}>Shuffle page</button>
+                        <button style={styles.chip} onClick={() => void startQueue(true, true)}>Shuffle all results</button>
+                        {queue.length > 0 && <>
+                            <span>Queue {queueIndex + 1} / {queue.length}</span>
+                            <button style={styles.chip} onClick={nextQueuedVideo}>Next in queue</button>
+                            <button style={styles.chip} onClick={() => setQueue([])}>Clear queue</button>
+                        </>}
+                        <span role="status">{queueMessage}</span>
+                    </div>
 
                     <div style={styles.contentGrid}>
                         <div style={styles.resultsPanel}>
                             <HomeFeed
                                 videos={results}
                                 selectedVideoId={selectedVideo?.id ?? null}
-                                onSelect={setSelectedVideo}
+                                onSelect={item => {
+                                    queueRequest.current++
+                                    setQueueMessage("")
+                                    setQueue([])
+                                    setSelectedVideo(item)
+                                }}
+                                onUpdate={item => {
+                                    setResults(current => current.map(video => video.id === item.id ? item : video))
+                                    setSelectedVideo(current => current?.id === item.id ? item : current)
+                                    setQueue(current => current.map(video => video.id === item.id ? item : video))
+                                }}
                             />
                         </div>
 
@@ -1223,8 +1298,10 @@ export const HomePage = () => {
                                 <>
                                     <div style={styles.playerFrame}>
                                         <LibraryPlayer
-                                            key={selectedVideo.id}
+                                            key={selectedVideo.id + ":" + queueVersion}
                                             id={selectedVideo.id}
+                                            autoPlay={queue.length > 0}
+                                            onEnded={queue.length ? nextQueuedVideo : undefined}
                                             src={`${backendOrigin}/api/library/items/${selectedVideo.id}/stream`}
                                             style={styles.video}
                                         />

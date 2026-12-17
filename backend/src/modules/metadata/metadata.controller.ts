@@ -336,9 +336,11 @@ export async function metadataRoutes(fastify: FastifyInstance) {
                 .send({ message: "itemId and a candidate are required." })
         }
 
-        const result = applyLookupCandidate(fastify, {
+        const expectedCode = typeof body.expectedCode === "string" ? body.expectedCode : undefined
+        const result = await applyLookupCandidate(fastify, {
             itemId,
             candidate,
+            expectedCode,
             alternativeCandidates: Array.isArray(body.alternativeCandidates)
                 ? (body.alternativeCandidates as MetadataLookupCandidate[])
                 : undefined,
@@ -347,7 +349,9 @@ export async function metadataRoutes(fastify: FastifyInstance) {
         })
 
         if (!result) {
-            return reply.code(404).send({ message: "Library item not found." })
+            return expectedCode
+                ? reply.code(409).send({ message: "The item or matching code changed. Refresh and retry." })
+                : reply.code(404).send({ message: "Library item not found." })
         }
 
         return result

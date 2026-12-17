@@ -1,4 +1,5 @@
 export type LibrarySearchParams = {
+    all?: boolean
     q?: string
     alternatives?: string[]
     actress?: string

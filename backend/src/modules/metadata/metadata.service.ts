@@ -519,6 +519,7 @@ export const applyLookupCandidate = async (
         alternativeCandidates?: MetadataLookupCandidate[]
         overwriteExisting?: boolean
         applyFields?: EditableMetadataField[]
+        expectedCode?: string
     }
 ) => {
     const item = getEditorItem(fastify, input.itemId)
@@ -526,6 +527,13 @@ export const applyLookupCandidate = async (
         return null
     }
 
+    if (input.expectedCode) {
+        const code = input.expectedCode.trim().toUpperCase()
+        const matches = (value?: string | null) => value?.trim().toUpperCase() === code
+        if (!matches(item.code) || !matches(input.candidate.code) ||
+            input.alternativeCandidates?.some(candidate => !matches(candidate.code))) return null
+        input.applyFields = input.applyFields?.filter(field => field !== "code") ?? []
+    }
     const fields = candidateToFields(input.candidate)
     const filtered = filterFieldsForItem(fields, item, {
         overwriteExisting: input.overwriteExisting,

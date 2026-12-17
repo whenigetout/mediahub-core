@@ -3,7 +3,9 @@ import { useEffect, useRef, useState, type CSSProperties } from "react"
 const defaults = { Arrow: 30, Ctrl: 60, Shift: 5 }
 const storageKey = "mediahub.seek"
 
-export function LibraryPlayer({ id, src, style }: { id: string; src: string; style: CSSProperties }) {
+export function LibraryPlayer({ id, src, style, onEnded, autoPlay }: {
+    id: string; src: string; style: CSSProperties; onEnded?: () => void; autoPlay?: boolean
+}) {
     const video = useRef<HTMLVideoElement>(null)
     const [steps, setSteps] = useState(defaults)
     const [draft, setDraft] = useState<Partial<Record<keyof typeof defaults, string>>>({})
@@ -117,7 +119,7 @@ export function LibraryPlayer({ id, src, style }: { id: string; src: string; sty
 
     return (
         <>
-            <video ref={video} controls preload="metadata" src={src} style={style} tabIndex={0}
+            <video ref={video} controls autoPlay={autoPlay} onEnded={onEnded} preload="metadata" src={src} style={style} tabIndex={0}
                 aria-label="Video player. Use left and right arrows to seek."
             />
             <details style={{ padding: "8px 12px" }}>

@@ -154,6 +154,7 @@ export const metadataApi = {
 
     apply: (input: {
         itemId: string
+        expectedCode?: string
         candidate: LookupCandidate
         alternativeCandidates?: LookupCandidate[]
         overwriteExisting?: boolean
