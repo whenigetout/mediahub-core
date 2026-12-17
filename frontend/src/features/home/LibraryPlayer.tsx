@@ -6,6 +6,7 @@ const storageKey = "mediahub.seek"
 export function LibraryPlayer({ id, src, style }: { id: string; src: string; style: CSSProperties }) {
     const video = useRef<HTMLVideoElement>(null)
     const [steps, setSteps] = useState(defaults)
+    const [draft, setDraft] = useState<Partial<Record<keyof typeof defaults, string>>>({})
     const endpoint = "/api/library/watch?id=" + encodeURIComponent(id)
 
     useEffect(() => {
@@ -97,33 +98,43 @@ export function LibraryPlayer({ id, src, style }: { id: string; src: string; sty
         }
     }, [endpoint])
 
+    useEffect(() => {
+        const seek = (event: KeyboardEvent) => {
+                    const player = video.current
+                    if (!player || (document.activeElement !== player && document.fullscreenElement !== player)) return
+                    if (event.altKey || event.metaKey || (event.ctrlKey && event.shiftKey)) return
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+                    if (!Number.isFinite(player.duration)) return
+                    event.preventDefault()
+                    event.stopPropagation()
+                    const step = event.ctrlKey ? steps.Ctrl : event.shiftKey ? steps.Shift : steps.Arrow
+                    player.currentTime = Math.max(0, Math.min(player.duration,
+                        player.currentTime + (event.key === "ArrowLeft" ? -step : step)))
+        }
+        window.addEventListener("keydown", seek, true)
+        return () => window.removeEventListener("keydown", seek, true)
+    }, [steps])
+
     return (
         <>
             <video ref={video} controls preload="metadata" src={src} style={style} tabIndex={0}
                 aria-label="Video player. Use left and right arrows to seek."
-                onKeyDown={event => {
-                    if (event.altKey || event.metaKey || (event.ctrlKey && event.shiftKey)) return
-                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
-                    const player = event.currentTarget
-                    if (!Number.isFinite(player.duration)) return
-                    event.preventDefault()
-                    const step = event.ctrlKey ? steps.Ctrl : event.shiftKey ? steps.Shift : steps.Arrow
-                    player.currentTime = Math.max(0, Math.min(player.duration,
-                        player.currentTime + (event.key === "ArrowLeft" ? -step : step)))
-                }}
             />
             <details style={{ padding: "8px 12px" }}>
                 <summary>Seek shortcuts</summary>
                 {(["Arrow", "Ctrl", "Shift"] as const).map(key => (
                     <label key={key} style={{ display: "block", marginTop: 8 }}>
                         {key === "Arrow" ? "Left / Right" : key + " + Left / Right"} (seconds){" "}
-                        <input type="number" min={1} max={600} defaultValue={steps[key]} key={steps[key]}
-                            onBlur={event => {
-                                const next = { ...steps, [key]: validStep(event.target.valueAsNumber, defaults[key]) }
-                                event.target.value = String(next[key])
+                        <input type="number" min={1} max={600} value={draft[key] ?? steps[key]}
+                            onChange={event => {
+                                setDraft(current => ({ ...current, [key]: event.target.value }))
+                                const value = validStep(event.target.valueAsNumber, 0)
+                                if (!value) return
+                                const next = { ...steps, [key]: value }
                                 setSteps(next)
                                 try { localStorage.setItem(storageKey, JSON.stringify(next)) } catch {}
                             }}
+                            onBlur={() => setDraft(current => ({ ...current, [key]: undefined }))}
                         />
                     </label>
                 ))}
